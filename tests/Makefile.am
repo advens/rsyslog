@@ -1540,6 +1540,7 @@ TESTS_OMHTTP_FLAKY_VALGRIND = \
 
 TESTS_IMJOURNAL = \
 	imjournal-basic.sh \
+	imjournal-field-bounds.sh \
 	imjournal-namespace-remote-conflict.sh \
 	imjournal-persiststateinterval-zero.sh \
 	imjournal-statefile.sh \
@@ -1555,6 +1556,7 @@ TESTS_IMJOURNAL_YAML = \
 	yaml-imjournal-persiststateinterval-zero.sh
 
 TESTS_IMJOURNAL_LIBYAML = \
+	yaml-imjournal-field-bounds.sh \
 	yaml-imjournal-statefile-directory.sh
 
 TESTS_IMJOURNAL_VALGRIND = \
