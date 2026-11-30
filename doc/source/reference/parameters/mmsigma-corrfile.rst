@@ -36,9 +36,14 @@ artifact. When it is set, every rule that fires on a message is fed to
 the correlation engine, and a correlation that fires is written to
 ``$!sigma_correlation`` (see :ref:`mmsigma-output`).
 
-The file is reloaded on HUP and when its modification time changes. A
-file that fails to load keeps the correlations in use. A reload starts
-every correlation window from empty.
+The file is reloaded on HUP and when its inode or modification time
+changes. A file that fails to load keeps the correlations in use. A
+correlation whose window, base rules, condition, group-by fields and
+value field are unchanged keeps its open groups across the reload, so
+a window that spans a rule deploy still fires, and a group that already
+fired does not fire again. Changing only its threshold, title or level
+keeps the groups too. Any other change starts that correlation from
+empty.
 
 Required when :ref:`param-mmsigma-mode` is ``contribution`` or
 :ref:`param-mmsigma-contribinput` is set.
