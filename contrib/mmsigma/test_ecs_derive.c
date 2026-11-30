@@ -124,6 +124,25 @@ int main(void) {
         CK(apply_int(ECS_XF_DNS_MAX_LABEL, wire) == (long)strlen(wire), "label over 63 bytes: as written");
     }
 
+    /* --- DNS registered label: the label a name is registered under --- */
+    CK(apply_int(ECS_XF_DNS_DOMAIN_ENTROPY, "x7k2q9m4v8b3n6p1.net") ==
+           apply_int(ECS_XF_DNS_ENTROPY, "x7k2q9m4v8b3n6p1"),
+       "registered label of label.tld is the label");
+    CK(apply_int(ECS_XF_DNS_DOMAIN_ENTROPY, "a1b2c3d4e5f6g7h8.cdn.example.com") ==
+           apply_int(ECS_XF_DNS_ENTROPY, "example"),
+       "subdomains are not measured");
+    CK(apply_int(ECS_XF_DNS_DOMAIN_DIGIT_RATIO, "a1b2c3d4e5f6g7h8.cdn.example.com") == 0,
+       "digits in subdomains are not counted");
+    CK(apply_int(ECS_XF_DNS_DOMAIN_DIGIT_RATIO, "www.k3j9x2.co.uk") == 50, "co.uk: label one level down");
+    CK(apply_int(ECS_XF_DNS_DOMAIN_DIGIT_RATIO, "www.k3j9x2.COM.au") == 50, "second-level label compared without case");
+    CK(apply_int(ECS_XF_DNS_DOMAIN_DIGIT_RATIO, "k3j9x2.co.uk.") == 50, "trailing dot skipped");
+    CK(apply_int(ECS_XF_DNS_DOMAIN_DIGIT_RATIO, "co.uk") == 0, "two labels: the second-level label itself");
+    CK(apply_int(ECS_XF_DNS_DOMAIN_DIGIT_RATIO, "k3j9x2.co.com") == 0, "co under a three-letter TLD is a label");
+    CK(apply_int(ECS_XF_DNS_DOMAIN_DIGIT_RATIO, "a1b2") == 50, "one label is its own registered label");
+    CK(apply_int(ECS_XF_DNS_DOMAIN_DIGIT_RATIO, "...") == 0, "no label: 0");
+    CK(apply_int(ECS_XF_DNS_DOMAIN_DIGIT_RATIO, "") == 0, "empty: 0");
+    CK(apply_int(ECS_XF_DNS_DOMAIN_DIGIT_RATIO, "(3)www(6)k3j9x2(3)net(0)") == 50, "wire form decoded first");
+
     /* --- COMPUTED: HTTP structural features --- */
     CK(apply_int(ECS_XF_URL_LENGTH, "abcd") == 4, "url length == 4");
     CK(apply_int(ECS_XF_URL_LENGTH, "") == 0, "url length(empty) == 0");

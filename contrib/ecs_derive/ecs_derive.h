@@ -14,9 +14,10 @@
  *  - SLICE transforms (url.path, identity) return a zero-copy pointer INTO the
  *    borrowed source value, no allocation.
  *  - COMPUTED transforms (DGA numeric features: entropy, digit ratio, longest
- *    label) format a small integer into a caller-provided scratch buffer. Scaled
- *    to integers (e.g. entropy x100) so the integer numeric matcher can threshold
- *    them from Sigma rules. Still allocation-free (caller owns the buffer).
+ *    label, and the entropy and digit ratio of the registered label) format a
+ *    small integer into a caller-provided scratch buffer. Scaled to integers
+ *    (e.g. entropy x100) so the integer numeric matcher can threshold them
+ *    from Sigma rules. Still allocation-free (caller owns the buffer).
  *
  * Copyright 2026 Advens.
  * Author: Jeremie Jourdin <jeremie.jourdin@advens.fr>
@@ -60,6 +61,8 @@ typedef enum {
     ECS_XF_DNS_ENTROPY, /* Shannon entropy of the name, bits/char x100            */
     ECS_XF_DNS_DIGIT_RATIO, /* digit fraction of the name x100 (0..100)            */
     ECS_XF_DNS_MAX_LABEL, /* length of the longest dot-separated label             */
+    ECS_XF_DNS_DOMAIN_ENTROPY, /* entropy of the registered label, bits/char x100 */
+    ECS_XF_DNS_DOMAIN_DIGIT_RATIO, /* digit fraction of the registered label x100 */
     /* --- COMPUTED HTTP structural features (integer output into the buffer) ---- */
     ECS_XF_URL_LENGTH, /* total URL length in bytes                          */
     ECS_XF_URL_PCT_COUNT, /* count of '%' (percent-encoding / obfuscation)      */
@@ -160,6 +163,51 @@ static inline size_t ecs__dns_wire_decode(const char *s, size_t n, char *dst, si
         i += len;
     }
     return o; /* the terminator was cut off: the labels are still whole */
+}
+
+/* Two-letter country-code TLDs often register names one level down, under
+ * one of these second-level labels (example.co.uk, example.com.au). This is
+ * the common set, not the public suffix list: under a suffix missing here the
+ * registered label found is the second-level one, which is short and plain,
+ * so a miss costs a detection, never a false alert. */
+static inline int ecs__dns_cc_second_level(const char *s, size_t n) {
+    static const char *const sld[] = {"ac",   "asso", "co", "com", "edu", "go", "gob",
+                                      "gouv", "gov",  "ne", "net", "nom", "or", "org"};
+    for (size_t k = 0; k < sizeof sld / sizeof sld[0]; k++) {
+        size_t i = 0;
+        if (strlen(sld[k]) != n) continue;
+        while (i < n && (s[i] | 0x20) == sld[k][i]) i++;
+        if (i == n) return 1;
+    }
+    return 0;
+}
+
+/* The label a name is registered under: example in www.example.com and in
+ * www.example.co.uk. A DGA randomizes this label. Content networks and
+ * telemetry put their random-looking parts in subdomains of a plain one, so
+ * measuring this label alone separates the two. Empty labels (a trailing or
+ * doubled dot) are skipped. A one-label name is its own registered label.
+ * Sets (*off,*len) within s and returns 1, or returns 0 when s has no label. */
+static inline int ecs__dns_registered_label(const char *s, size_t n, size_t *off, size_t *len) {
+    size_t start[3], size[3], i = n;
+    int k = 0, pick;
+    while (i > 0 && k < 3) {
+        size_t end;
+        while (i > 0 && s[i - 1] == '.') i--;
+        end = i;
+        while (i > 0 && s[i - 1] != '.') i--;
+        if (end > i) {
+            start[k] = i;
+            size[k] = end - i;
+            k++;
+        }
+    }
+    if (k == 0) return 0;
+    pick = k >= 2 ? 1 : 0;
+    if (k == 3 && size[0] == 2 && ecs__dns_cc_second_level(s + start[1], size[1])) pick = 2;
+    *off = start[pick];
+    *len = size[pick];
+    return 1;
 }
 
 /* Apply one transform to a borrowed source value (val,vlen). SLICE transforms
@@ -286,6 +334,30 @@ static inline __attribute__((always_inline)) int ecs_derive_apply(
                 }
             }
             n = snprintf(buf, bufcap, "%zu", maxlen);
+            if (n < 0 || (size_t)n >= bufcap) return 0;
+            *out = buf;
+            *out_len = (size_t)n;
+            return 1;
+        }
+        case ECS_XF_DNS_DOMAIN_ENTROPY:
+        case ECS_XF_DNS_DOMAIN_DIGIT_RATIO: {
+            char dnsname[ECS_DNS_NAME_MAX];
+            size_t dl = ecs__dns_wire_decode(val, vlen, dnsname, sizeof dnsname);
+            const char *name = dl > 0 ? dnsname : val;
+            size_t off = 0, llen = 0;
+            long v = 0;
+            int n;
+            if (ecs__dns_registered_label(name, dl > 0 ? dl : vlen, &off, &llen)) {
+                if (xf == ECS_XF_DNS_DOMAIN_ENTROPY) {
+                    v = ecs__shannon_x100(name + off, llen);
+                } else {
+                    size_t digits = 0;
+                    for (size_t i = 0; i < llen; i++)
+                        if (name[off + i] >= '0' && name[off + i] <= '9') digits++;
+                    v = (long)((digits * 100 + llen / 2) / llen);
+                }
+            }
+            n = snprintf(buf, bufcap, "%ld", v);
             if (n < 0 || (size_t)n >= bufcap) return 0;
             *out = buf;
             *out_len = (size_t)n;

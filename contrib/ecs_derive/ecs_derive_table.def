@@ -76,3 +76,8 @@ ECS_DERIVE("event.type", "event.action", ECS_XF_FW_DISPOSITION)
 ECS_DERIVE("dns.question.name_entropy", "dns.question.name", ECS_XF_DNS_ENTROPY)
 ECS_DERIVE("dns.question.name_digit_ratio", "dns.question.name", ECS_XF_DNS_DIGIT_RATIO)
 ECS_DERIVE("dns.question.name_max_label", "dns.question.name", ECS_XF_DNS_MAX_LABEL)
+/* The same two features on the registered label alone (example in
+ * www.example.co.uk), where a DGA puts its randomness and a content network
+ * does not. */
+ECS_DERIVE("dns.question.registered_label_entropy", "dns.question.name", ECS_XF_DNS_DOMAIN_ENTROPY)
+ECS_DERIVE("dns.question.registered_label_digit_ratio", "dns.question.name", ECS_XF_DNS_DOMAIN_DIGIT_RATIO)
