@@ -955,6 +955,7 @@ EXTRA_DIST = \
     source/reference/parameters/mmsigma-corrfile.rst \
     source/reference/parameters/mmsigma-corrmaxahead.rst \
     source/reference/parameters/mmsigma-corrmaxbehind.rst \
+    source/reference/parameters/mmsigma-corrmaxbytes.rst \
     source/reference/parameters/mmsigma-corrmaxdistinct.rst \
     source/reference/parameters/mmsigma-corrmaxeventspergroup.rst \
     source/reference/parameters/mmsigma-corrmaxgroups.rst \
