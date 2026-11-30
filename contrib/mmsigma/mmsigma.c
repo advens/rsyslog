@@ -119,6 +119,15 @@ STATSCOUNTER_DEF(ctrReSkipped, mutCtrReSkipped)
  * correlation still sees every hit).  Incremented live by (fired - cap) per
  * over-cap event. */
 STATSCOUNTER_DEF(ctrHitsTruncated, mutCtrHitsTruncated)
+/* values.truncated: fields with more values than the matcher keeps, so the
+ * values past the bound were not matched. values.negated_truncated: negated
+ * predicates that held on such a field, a hit the dropped values might have
+ * prevented. Both stay 0 with a libsigma that matches one value per field. */
+STATSCOUNTER_DEF(ctrValuesTruncated, mutCtrValuesTruncated)
+STATSCOUNTER_DEF(ctrValuesNegatedTruncated, mutCtrValuesNegatedTruncated)
+/* values.reevaluated: events evaluated a second time because a field the
+ * rules read is an array. */
+STATSCOUNTER_DEF(ctrValuesReevaluated, mutCtrValuesReevaluated)
 
 /* corr.timestamp.fallback: with useLogTimestamp on, events with no usable
  * event time (absent, unparseable or not finite), so the correlation used the
@@ -292,6 +301,8 @@ typedef struct wrkrInstanceData {
     char corrVal[MMSIGMA_CORR_VAL_ARENA];
     enrich_reader_t* prevReader; /* this worker's view of pData->prev */
     tf_store_t tf; /* field values read for the current message */
+    uint64_t valuesTruncated; /* eval's values counters already published */
+    uint64_t valuesNegatedTruncated;
 } wrkrInstanceData_t;
 
 static const char* mmsigma_corr_field_fn(void* ctx, const char* name);
@@ -884,6 +895,9 @@ typedef struct {
         const char* name;
         const char* val;
     } corr_memo[MMSIGMA_CORR_VAL_MEMO];
+    /* Set when a field the matcher asked for is an array, which has no
+     * single value: the event is then evaluated again with every element. */
+    int saw_array;
 } mmsigma_fieldctx_t;
 
 /* Next COMPUTED-value slot in the per-event arena; wraps to the start when a
@@ -952,7 +966,11 @@ static const char* mmsigma_field_fn(void* ctx, const char* name, uint32_t name_l
                  * rarity resolves on every event. base carries no rarity
                  * suffix, so this never recurses into this block. */
                 size_t bvlen = 0;
+                /* An array base has no prevalence on either path, so it is
+                 * no reason to evaluate the event again. */
+                const int saw_array = fc->saw_array;
                 const char* bv = mmsigma_field_fn(ctx, base, (uint32_t)blen, &bvlen);
+                fc->saw_array = saw_array;
                 enrich_prev_t pv;
                 /* 1 only for a warmed table: a cold table never scores
                  * every value as rare. */
@@ -972,9 +990,16 @@ static const char* mmsigma_field_fn(void* ctx, const char* name, uint32_t name_l
     /* The parsed field, or what $! holds for it: a value the configuration
      * set after the parse (X-Forwarded-For promoted into source.ip), or a
      * field mmenrich emitted (geoip, cti, tls.ja4, derived ECS fields). */
-    if (tf_get(&fc->tf, name, &val, &vlen) == 0) {
+    msgJSONLeaf_t leaf = MSG_JSON_LEAF_ABSENT;
+    if (tf_get_leaf(&fc->tf, name, &val, &vlen, &leaf) == 0) {
         *out_len = vlen;
         return val;
+    }
+    if (leaf == MSG_JSON_LEAF_ARRAY) {
+        /* The array is the field's value: never replace it with a derived
+         * one. The values run reads its elements. */
+        fc->saw_array = 1;
+        return NULL;
     }
     /* Absent: try an ECS derivation. E.g. a rule on url.path resolves
      * against url.original when neither the rulebase nor mmenrich emitted
@@ -1004,6 +1029,40 @@ static const char* mmsigma_field_fn(void* ctx, const char* name, uint32_t name_l
     return NULL; /* field absent, not derivable, not enriched */
 }
 
+#if defined(SIGMA_HAVE_EVAL_RUN_VALUES) && defined(RS_HAVE_MSG_GET_JSON_PROP_VALUES)
+    #define MMSIGMA_ARRAY_FIELDS 1
+    #define MMSIGMA_VALUES_MAX 16 /* values handed to the matcher per field */
+/* Several-values resolver for sigma_eval_run_values. A field that resolves
+ * through mmsigma_field_fn (parsed or $! scalar, derived field, prevalence,
+ * event.original) is one value. An array field gives its string, number and
+ * boolean elements in order, as a template renders them, copied by tf and
+ * valid for the event. The count may exceed max: the matcher then counts the
+ * field as truncated. */
+static int mmsigma_values_fn(void* ctx, const char* name, uint32_t name_len, sigma_val_t* out, int max) {
+    mmsigma_fieldctx_t* fc = (mmsigma_fieldctx_t*)ctx;
+    size_t vlen = 0;
+    const char* v = mmsigma_field_fn(ctx, name, name_len, &vlen);
+    if (v != NULL) {
+        if (max > 0) {
+            out[0].ptr = v;
+            out[0].len = vlen;
+        }
+        return 1;
+    }
+    if (fc == NULL) return 0;
+    const char* vals[MMSIGMA_VALUES_MAX];
+    size_t lens[MMSIGMA_VALUES_MAX];
+    const size_t cap = max < 0 ? 0 : ((size_t)max < MMSIGMA_VALUES_MAX ? (size_t)max : MMSIGMA_VALUES_MAX);
+    const int n = tf_get_values(&fc->tf, name, vals, lens, cap);
+    if (n <= 0) return 0;
+    for (size_t i = 0; i < (size_t)n && i < cap; i++) {
+        out[i].ptr = vals[i];
+        out[i].len = lens[i];
+    }
+    return n;
+}
+#endif
+
 static const char* verdict_name(uint8_t v) {
     switch (v) {
         case SIGMA_VERDICT_BENIGN:
@@ -1030,7 +1089,13 @@ static const char* mmsigma_corr_field_fn(void* ctx, const char* name) {
     if (fc == NULL || name == NULL) return NULL;
     for (uint32_t i = 0; i < fc->corr_n; i++)
         if (fc->corr_memo[i].name == name || strcmp(fc->corr_memo[i].name, name) == 0) return fc->corr_memo[i].val;
-    if (tf_get(&fc->tf, name, &val, &vlen) == 0) {
+    int found = tf_get(&fc->tf, name, &val, &vlen) == 0;
+#ifdef MMSIGMA_ARRAY_FIELDS
+    /* An array field keys correlation state on its first element, so a
+     * group keeps one value per field. */
+    if (!found) found = tf_get_values(&fc->tf, name, &val, &vlen, 1) > 0;
+#endif
+    if (found) {
         if (fc->corr_arena == NULL || vlen >= fc->corr_cap - fc->corr_off) {
             STATSCOUNTER_INC(ctrCorrValOverflow, mutCtrCorrValOverflow);
             return NULL;
@@ -1514,6 +1579,8 @@ BEGINdoAction_NoStrings
         if (pWrkrData->eval == NULL || pWrkrData->evalGen != dbh->gen) {
             if (pWrkrData->eval != NULL) sigma_eval_free(pWrkrData->eval);
             pWrkrData->eval = sigma_eval_create(db);
+            pWrkrData->valuesTruncated = 0; /* a new scratch counts from 0 */
+            pWrkrData->valuesNegatedTruncated = 0;
             pWrkrData->evalGen = pWrkrData->eval != NULL ? dbh->gen : 0;
             if (pWrkrData->eval == NULL) FINALIZE;
             if (pWrkrData->hitsCap < db->n_rules) {
@@ -1554,6 +1621,26 @@ BEGINdoAction_NoStrings
          * tf_get in locked mode). */
         tf_lock(&fctx.tf);
         int n = sigma_eval_run(pWrkrData->eval, mmsigma_field_fn, (void*)&fctx, hits, (int)pWrkrData->hitsCap);
+#ifdef MMSIGMA_ARRAY_FIELDS
+        /* An array field (an ECS event.type, related.ip) matches on any
+         * element. The single-value run cannot see one, so an event that holds
+         * one is evaluated again over every element and only the second result
+         * counts. Events without arrays keep the single-value cost. */
+        if (fctx.saw_array) {
+            STATSCOUNTER_INC(ctrValuesReevaluated, mutCtrValuesReevaluated);
+            fctx.derive_off = 0; /* the first run's derived values are dropped with its hits */
+            n = sigma_eval_run_values(pWrkrData->eval, mmsigma_values_fn, (void*)&fctx, hits, (int)pWrkrData->hitsCap);
+            const uint64_t t = sigma_eval_values_truncated(pWrkrData->eval);
+            const uint64_t nt = sigma_eval_values_negated_truncated(pWrkrData->eval);
+            if (t > pWrkrData->valuesTruncated)
+                STATSCOUNTER_ADD(ctrValuesTruncated, mutCtrValuesTruncated, (unsigned)(t - pWrkrData->valuesTruncated));
+            if (nt > pWrkrData->valuesNegatedTruncated)
+                STATSCOUNTER_ADD(ctrValuesNegatedTruncated, mutCtrValuesNegatedTruncated,
+                                 (unsigned)(nt - pWrkrData->valuesNegatedTruncated));
+            pWrkrData->valuesTruncated = t;
+            pWrkrData->valuesNegatedTruncated = nt;
+        }
+#endif
         tf_unlock(&fctx.tf);
         if (n <= 0) FINALIZE; /* no match, no output */
         STATSCOUNTER_INC(ctrMatchedEvents, mutCtrMatchedEvents);
@@ -1774,6 +1861,15 @@ BEGINmodInit()
     STATSCOUNTER_INIT(ctrHitsTruncated, mutCtrHitsTruncated);
     CHKiRet(statsobj.AddCounter(mmsigmaStats, UCHAR_CONSTANT("hits.truncated"), ctrType_IntCtr, CTR_FLAG_RESETTABLE,
                                 &ctrHitsTruncated));
+    STATSCOUNTER_INIT(ctrValuesTruncated, mutCtrValuesTruncated);
+    CHKiRet(statsobj.AddCounter(mmsigmaStats, UCHAR_CONSTANT("values.truncated"), ctrType_IntCtr, CTR_FLAG_RESETTABLE,
+                                &ctrValuesTruncated));
+    STATSCOUNTER_INIT(ctrValuesNegatedTruncated, mutCtrValuesNegatedTruncated);
+    CHKiRet(statsobj.AddCounter(mmsigmaStats, UCHAR_CONSTANT("values.negated_truncated"), ctrType_IntCtr,
+                                CTR_FLAG_RESETTABLE, &ctrValuesNegatedTruncated));
+    STATSCOUNTER_INIT(ctrValuesReevaluated, mutCtrValuesReevaluated);
+    CHKiRet(statsobj.AddCounter(mmsigmaStats, UCHAR_CONSTANT("values.reevaluated"), ctrType_IntCtr, CTR_FLAG_RESETTABLE,
+                                &ctrValuesReevaluated));
     STATSCOUNTER_INIT(ctrCorrTsFallback, mutCtrCorrTsFallback);
     CHKiRet(statsobj.AddCounter(mmsigmaStats, UCHAR_CONSTANT("corr.timestamp.fallback"), ctrType_IntCtr,
                                 CTR_FLAG_RESETTABLE, &ctrCorrTsFallback));
