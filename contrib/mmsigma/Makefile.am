@@ -14,14 +14,15 @@ pkglib_LTLIBRARIES = mmsigma.la
 
 mmsigma_la_SOURCES = mmsigma.c mmsigma_atomic.h
 # -I../ecs_derive: shared ECS derived-field layer. The prevalence table is
-# read through libenrich (pkg-config enrich).
+# read through libenrich (pkg-config enrich). OpenSSL, when rsyslog is built
+# with it, verifies signed artifacts (verifykey).
 mmsigma_la_CPPFLAGS = $(RSRT_CFLAGS) $(PTHREADS_CFLAGS) $(JSON_C_CFLAGS) \
                       $(LIBLOGNORM_CFLAGS) $(LIBSIGMA_CFLAGS) $(LIBENRICH_CFLAGS) \
-                      -I$(srcdir)/../ecs_derive
+                      $(OPENSSL_CFLAGS) -I$(srcdir)/../ecs_derive
 mmsigma_la_LDFLAGS = -module -avoid-version
 # -lm: ecs_derive.h's DNS-entropy feature uses log2() in the module field
 # resolver (mmnormalize/mmjsonparse declare -lm the same way).
-mmsigma_la_LIBADD = $(JSON_C_LIBS) $(LIBLOGNORM_LIBS) $(LIBSIGMA_LIBS) $(LIBENRICH_LIBS) -lm
+mmsigma_la_LIBADD = $(JSON_C_LIBS) $(LIBLOGNORM_LIBS) $(LIBSIGMA_LIBS) $(LIBENRICH_LIBS) $(OPENSSL_LIBS) -lm
 
 noinst_PROGRAMS = test_ecs_derive
 
