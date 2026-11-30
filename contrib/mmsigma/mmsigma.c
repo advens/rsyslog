@@ -271,7 +271,12 @@ typedef struct _instanceData {
     corr_engine_t* corrEngine;
     corr_artifact_t* corrArtifact; /* backs corrEngine's string/array storage */
     pthread_rwlock_t corrRwlock; /* guards engine-pointer swap vs in-flight readers */
+    /* One correlation reload at a time: HUP waits for it, the per-message
+     * check skips while one runs. Guards corrMtime and corrIno, the file
+     * state of the last load. */
+    pthread_mutex_t corrReloadMutex;
     time_t corrMtime;
+    ino_t corrIno;
     /* eviction caps (CONFIG params -> corr_caps_t) */
     int corrMaxGroups;
     int corrMaxDistinct;
@@ -780,8 +785,11 @@ static void publish_corr_stats(instanceData* pData) {
     pthread_rwlock_unlock(&pData->corrRwlock);
 }
 
-static rsRetVal reloadCorrEngine(instanceData* pData) {
+/* Load corrFile into a new engine and swap it in. corrReloadMutex held. *sb
+ * is the stat taken before the load; it becomes the watermark on success. */
+static rsRetVal reload_corr_locked(instanceData* pData, const struct stat* sb) {
     DEFiRet;
+    size_t kept = 0;
     corr_engine_t* newEng = NULL;
     corr_artifact_t* newArt = NULL;
     corr_engine_t* oldEng;
@@ -796,6 +804,10 @@ static rsRetVal reloadCorrEngine(instanceData* pData) {
     pthread_rwlock_wrlock(&pData->corrRwlock);
     oldEng = pData->corrEngine;
     oldArt = pData->corrArtifact;
+    /* No worker holds the old engine under the write lock: move the groups
+     * of every correlation that did not change, so their windows and fire
+     * suppression survive the reload. */
+    if (oldEng != NULL) kept = corr_engine_adopt(newEng, oldEng);
     /* Fold the retiring engine's final boundary tally into the persistent base
      * (its internal counters die with it), and add this load's loader tally,
      * before swapping, so the published impstats totals span all generations. */
@@ -817,27 +829,39 @@ static rsRetVal reloadCorrEngine(instanceData* pData) {
 
     /* The write lock drained all in-flight readers before the swap, so no worker
      * can still hold the old engine once it is released; freeing it now is safe.
-     * In-flight window state is dropped on reload (correlations re-accumulate
-     * within their window, same semantics as the Python
-     * SigmaCorrelationEngine.load()). */
+     * A correlation that changed starts from empty. */
     if (oldEng != NULL) corr_engine_free(oldEng);
     if (oldArt != NULL) corr_artifact_free(oldArt);
+    if (sb != NULL) {
+        pData->corrMtime = sb->st_mtime;
+        pData->corrIno = sb->st_ino;
+    }
 
     publish_corr_stats(pData);
-    LogMsg(0, RS_RET_OK, LOG_INFO, "mmsigma: correlations reloaded (%zu rules) from %s", corr_engine_rule_count(newEng),
-           pData->corrFile);
+    LogMsg(0, RS_RET_OK, LOG_INFO, "mmsigma: correlations reloaded (%zu rules, %zu kept their state) from %s",
+           corr_engine_rule_count(newEng), kept, pData->corrFile);
 finalize_it:
     RETiRet;
 }
 
-/* Cheap mtime check for the correlation artifact; same watermark-on-success
- * discipline as check_db_reload (a partial/truncated mid-transfer artifact is
- * retried on the next check rather than stranding the edge on stale state). */
+/* SIGHUP: reload unconditionally. */
+static rsRetVal reloadCorrEngine(instanceData* pData) {
+    struct stat sb;
+    pthread_mutex_lock(&pData->corrReloadMutex);
+    rsRetVal r = reload_corr_locked(pData, stat((const char*)pData->corrFile, &sb) == 0 ? &sb : NULL);
+    pthread_mutex_unlock(&pData->corrReloadMutex);
+    return r;
+}
+
+/* Cheap mtime/inode check from the worker path, one worker at a time. Only a
+ * load advances the watermark, so a partial or unsigned file is retried. */
 static void check_corr_reload(instanceData* pData) {
     struct stat sb;
-    if (stat((const char*)pData->corrFile, &sb) != 0) return;
-    if (sb.st_mtime == pData->corrMtime) return;
-    if (reloadCorrEngine(pData) == RS_RET_OK) pData->corrMtime = sb.st_mtime;
+    if (pthread_mutex_trylock(&pData->corrReloadMutex) != 0) return;
+    if (stat((const char*)pData->corrFile, &sb) == 0 &&
+        (sb.st_mtime != pData->corrMtime || sb.st_ino != pData->corrIno))
+        (void)reload_corr_locked(pData, &sb);
+    pthread_mutex_unlock(&pData->corrReloadMutex);
 }
 
 static int mmsigma_apply_owned(void* ctx, const corr_rule_t* r, const char* const* g, size_t n) {
@@ -1426,6 +1450,8 @@ BEGINcreateInstance
     pData->corrEngine = NULL;
     pData->corrArtifact = NULL;
     pData->corrMtime = 0;
+    pData->corrIno = 0;
+    pthread_mutex_init(&pData->corrReloadMutex, NULL);
     pData->corrMaxGroups = 0;
     pData->corrMaxDistinct = 0;
     pData->corrMaxEventsPerGroup = 0;
@@ -1505,6 +1531,7 @@ BEGINfreeInstance
     pthread_mutex_unlock(&pData->reloadMutex);
     pthread_rwlock_destroy(&pData->corrRwlock);
     pthread_mutex_destroy(&pData->reloadMutex);
+    pthread_mutex_destroy(&pData->corrReloadMutex);
     free(pData->corrFile);
     pData->corrFile = NULL;
     free(pData->dbPath);
@@ -1690,7 +1717,10 @@ BEGINnewActInst
         if (build_corr_engine(pData, &eng, &art, &ls) == 0) {
             /* Only a load advances the watermark, so a file that is not
              * valid yet (a signature still to come) is retried. */
-            if (have_sb) pData->corrMtime = sb.st_mtime;
+            if (have_sb) {
+                pData->corrMtime = sb.st_mtime;
+                pData->corrIno = sb.st_ino;
+            }
             pData->corrEngine = eng;
             pData->corrArtifact = art;
             pData->corrLoadAccum.rules_rejected += ls.rules_rejected;

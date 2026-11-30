@@ -60,7 +60,7 @@ Main Features
 Requirements
 ============
 
-- libsigma 4.3.0 or later.
+- libsigma 4.4.0 or later.
 - libenrich, for :ref:`param-mmsigma-prevalence_db`.
 - rsyslog built with ``--enable-openssl``, for
   :ref:`param-mmsigma-verifykey`.
@@ -461,8 +461,9 @@ line that contains partial JSON is still evaluated as a log line.
 Notes
 =====
 
-- A reload of :ref:`param-mmsigma-corrfile` starts every correlation
-  window from empty.
+- A reload of :ref:`param-mmsigma-corrfile` keeps the open groups of
+  every correlation whose definition did not change. A restart of
+  rsyslog starts every correlation window from empty.
 - Without :ref:`param-mmsigma-verifykey`, mmsigma does not check where
   a ``.sigmac`` or ``rules.corr.json`` file comes from. Keep them
   writable only by the account that deploys them either way.
