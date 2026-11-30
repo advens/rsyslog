@@ -40,6 +40,8 @@
 #ifndef TURBO_FIELD_H
 #define TURBO_FIELD_H
 
+#include <limits.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,14 +50,21 @@
 #ifndef RS_HAVE_MSG_GET_JSON_PROP_STR
     #error "this rsyslog core has no msgGetJSONPropStr(): apply the rsyslog port msg.c patch"
 #endif
+#ifndef RS_HAVE_MSG_GET_JSON_PROP_VALUES
+    #error "this rsyslog core has no msgGetJSONPropValuesLocked()"
+#endif
 
 /* The word copies below go through a call: inlined, a fortified memcpy()
  * into a buffer of known size at a variable offset becomes a checked call
  * per word. */
 #if defined(__GNUC__)
     #define TF_NOINLINE __attribute__((noinline))
+    #define TF_MAYBE_UNUSED __attribute__((unused))
+    #define TF_ALWAYS_INLINE __attribute__((always_inline))
 #else
     #define TF_NOINLINE
+    #define TF_MAYBE_UNUSED
+    #define TF_ALWAYS_INLINE
 #endif
 
 /* Longest dotted name read; a longer name is reported absent. */
@@ -71,6 +80,7 @@
 #define TF_MEMO 256
 #define TF_MEMO_FILL 160
 #define TF_MEMO_NAME 64
+#define TF_VALUES_MAX 64 /* array values tf_get_values() keeps per field */
 
 typedef struct tf_chunk {
     struct tf_chunk *next; /* older chunk, NULL for the first one */
@@ -79,15 +89,24 @@ typedef struct tf_chunk {
     char data[];
 } tf_chunk_t;
 
+/* One value of an array field. */
 typedef struct {
-    uint32_t gen; /* the message found, val and len belong to */
+    const char *val;
+    size_t len;
+} tf_value_t;
+
+typedef struct {
+    uint32_t gen; /* the message leaf, val and len belong to */
+    uint32_t vgen; /* the message vals and nvals belong to */
     uint8_t nlen;
-    uint8_t found;
+    uint8_t leaf; /* msgJSONLeaf_t */
     char name[TF_MEMO_NAME]; /* a copy: callers pass names in stack buffers */
     char path[TF_MEMO_NAME + 1]; /* "!source!ip", NUL-terminated */
     msgJSONKey_t key;
     const char *val;
     size_t len;
+    const tf_value_t *vals; /* min(nvals, TF_VALUES_MAX) entries */
+    size_t nvals;
 } tf_memo_t;
 
 typedef struct {
@@ -129,7 +148,7 @@ static inline tf_chunk_t *tf_chunk_new(const size_t cap, tf_chunk_t *const next)
 /* 0 on success, -1 when the first chunk cannot be allocated. */
 static inline int tf_store_init(tf_store_t *const st) {
     memset(st->key, 0, sizeof(st->key));
-    for (unsigned i = 0; i < TF_MEMO; ++i) st->memo[i].gen = 0;
+    for (unsigned i = 0; i < TF_MEMO; ++i) st->memo[i].gen = st->memo[i].vgen = 0;
     st->gen = 1;
     st->n_memo = 0;
     st->head = tf_chunk_new(TF_CHUNK, NULL);
@@ -148,7 +167,7 @@ static inline void tf_store_reset(tf_store_t *const st) {
     c->used = 0;
     st->head = c;
     if (++st->gen == 0) { /* wrapped: no answer may look current */
-        for (unsigned i = 0; i < TF_MEMO; ++i) st->memo[i].gen = 0;
+        for (unsigned i = 0; i < TF_MEMO; ++i) st->memo[i].gen = st->memo[i].vgen = 0;
         st->gen = 1;
     }
 }
@@ -242,11 +261,14 @@ static inline int tf_name_eq(const char *const a, const char *const b, const siz
     return x == y;
 }
 
-/* Read the text of the scalar field name ("source.ip"). On success *val
- * points to a NUL-terminated copy of *len bytes, valid until the next
- * tf_store_reset(). Returns 0, or -1 when the field is absent, null, an
- * object or an array, or cannot be copied. */
-static int tf_get(const tf_ctx_t *const tf, const char *const name, const char **const val, size_t *const len) {
+/* The body of tf_get() and tf_get_leaf(). tf_get() is one out-of-line copy
+ * with the leaf stores folded away; tf_get_leaf() is inlined into each
+ * caller, which reads fields from one place per module. */
+TF_ALWAYS_INLINE static inline int tf_get_impl(const tf_ctx_t *const tf,
+                                               const char *const name,
+                                               const char **const val,
+                                               size_t *const len,
+                                               msgJSONLeaf_t *const leaf) {
     char path[TF_NAME_MAX + 1];
     const size_t n = strlen(name);
     uint32_t h;
@@ -254,7 +276,9 @@ static int tf_get(const tf_ctx_t *const tf, const char *const name, const char *
     tf_chunk_t *c = st->head;
     size_t vlen = 0;
     rsRetVal r;
+    msgJSONLeaf_t lf = MSG_JSON_LEAF_ABSENT;
 
+    if (leaf != NULL) *leaf = MSG_JSON_LEAF_ABSENT;
     if (n == 0 || n + 1 >= TF_NAME_MAX || c == NULL) return -1;
     h = tf_name_hash(name, n);
     tf_memo_t *m = NULL;
@@ -281,7 +305,8 @@ static int tf_get(const tf_ctx_t *const tf, const char *const name, const char *
             tf_memo_t *const s = &st->memo[i];
             if (s->nlen != n || !tf_name_eq(s->name, name, n)) continue;
             if (s->gen == st->gen) {
-                if (!s->found) return -1;
+                if (leaf != NULL) *leaf = (msgJSONLeaf_t)s->leaf;
+                if (s->leaf != MSG_JSON_LEAF_SCALAR) return -1;
                 *val = s->val;
                 *len = s->len;
                 return 0;
@@ -310,7 +335,7 @@ static int tf_get(const tf_ctx_t *const tf, const char *const name, const char *
     }
     if (!tf->locked) MsgLock(tf->msg);
     r = msgGetJSONPropStrLocked(tf->msg, (const uchar *)p, n + 1, key, (uchar *)c->data + c->used, c->cap - c->used,
-                                &vlen);
+                                &vlen, &lf);
     if (r == RS_RET_PROVIDED_BUFFER_TOO_SMALL) {
         /* vlen is the length that did not fit */
         tf_chunk_t *nc = NULL;
@@ -319,14 +344,15 @@ static int tf_get(const tf_ctx_t *const tf, const char *const name, const char *
             r = RS_RET_OUT_OF_MEMORY;
         } else {
             st->head = c = nc;
-            r = msgGetJSONPropStrLocked(tf->msg, (const uchar *)p, n + 1, key, (uchar *)c->data, c->cap, &vlen);
+            r = msgGetJSONPropStrLocked(tf->msg, (const uchar *)p, n + 1, key, (uchar *)c->data, c->cap, &vlen, &lf);
         }
     }
     if (!tf->locked) MsgUnlock(tf->msg);
     if (r != RS_RET_OK && r != RS_RET_NOT_FOUND) return -1; /* not remembered: may succeed later */
+    if (leaf != NULL) *leaf = lf;
     if (m != NULL) {
         m->gen = st->gen;
-        m->found = r == RS_RET_OK;
+        m->leaf = (uint8_t)lf;
         m->val = r == RS_RET_OK ? c->data + c->used : NULL;
         m->len = r == RS_RET_OK ? vlen : 0;
     }
@@ -335,6 +361,133 @@ static int tf_get(const tf_ctx_t *const tf, const char *const name, const char *
     *len = vlen;
     c->used += vlen + 1;
     return 0;
+}
+
+/* Read the text of the scalar field name ("source.ip"). On success *val
+ * points to a NUL-terminated copy of *len bytes, valid until the next
+ * tf_store_reset(). Returns 0, or -1 when the field is absent, null, an
+ * object or an array, or cannot be copied. leaf is NULL, or receives what
+ * the field holds (msgJSONLeaf_t) on every return, MSG_JSON_LEAF_ABSENT
+ * when the field could not be read. */
+TF_ALWAYS_INLINE static inline int tf_get_leaf(const tf_ctx_t *const tf,
+                                               const char *const name,
+                                               const char **const val,
+                                               size_t *const len,
+                                               msgJSONLeaf_t *const leaf) {
+    return tf_get_impl(tf, name, val, len, leaf);
+}
+
+/* tf_get_leaf() for a caller that does not need the field's type. */
+static int tf_get(const tf_ctx_t *const tf, const char *const name, const char **const val, size_t *const len) {
+    return tf_get_impl(tf, name, val, len, NULL);
+}
+
+/* Read the values of the array field name ("related.ip"): each string,
+ * number and boolean element, as a template renders it. vals[i] and lens[i]
+ * receive the first min(n, max) of them, NUL-terminated copies valid until
+ * the next tf_store_reset(). Returns n, the count of such elements, which
+ * may exceed max. Returns -1 when the field is not an array (a scalar too:
+ * tf_get() reads that) or cannot be copied. */
+TF_MAYBE_UNUSED static int tf_get_values(
+    const tf_ctx_t *const tf, const char *const name, const char **const vals, size_t *const lens, const size_t max) {
+    size_t off[TF_VALUES_MAX], len[TF_VALUES_MAX];
+    char path[TF_NAME_MAX + 1];
+    const size_t n = strlen(name);
+    tf_store_t *const st = tf->store;
+    tf_memo_t *m = NULL;
+    const char *v;
+    size_t vl, cnt = 0, need = 0;
+    msgJSONLeaf_t lf;
+    rsRetVal r;
+
+    if (n == 0 || n + 1 >= TF_NAME_MAX || st->head == NULL || (max > 0 && (vals == NULL || lens == NULL))) return -1;
+    /* the type, from the memo when this message read the field already */
+    (void)tf_get_leaf(tf, name, &v, &vl, &lf);
+    if (lf != MSG_JSON_LEAF_ARRAY) return -1;
+    if (n < TF_MEMO_NAME) {
+        const uint32_t h = tf_name_hash(name, n);
+        const uint64_t want = (uint64_t)1 << 32 | h;
+        for (unsigned i = h & (TF_MEMO - 1), probes = 0; probes < TF_MEMO; i = (i + 1) & (TF_MEMO - 1), ++probes) {
+            const uint64_t k = st->key[i];
+            if (k == 0) break;
+            if (k != want) continue;
+            tf_memo_t *const s = &st->memo[i];
+            if (s->nlen != n || !tf_name_eq(s->name, name, n)) continue;
+            m = s;
+            break;
+        }
+    }
+    if (m == NULL || m->vgen != st->gen) {
+        const char *p = path;
+        const msgJSONKey_t *key = NULL;
+        tf_chunk_t *c = st->head;
+        if (m != NULL) {
+            p = m->path;
+            key = &m->key;
+        } else {
+            path[0] = '!';
+            tf_path_from_name(path + 1, name, n);
+            path[n + 1] = '\0';
+        }
+        if (!tf->locked) MsgLock(tf->msg);
+        r = msgGetJSONPropValuesLocked(tf->msg, (const uchar *)p, n + 1, key, (uchar *)c->data + c->used,
+                                       c->cap - c->used, off, len, TF_VALUES_MAX, &cnt, &need);
+        if (r == RS_RET_PROVIDED_BUFFER_TOO_SMALL) {
+            tf_chunk_t *nc = NULL;
+            if (need < SIZE_MAX / 2) nc = tf_chunk_new(need > TF_CHUNK ? need : TF_CHUNK, c);
+            if (nc == NULL) {
+                r = RS_RET_OUT_OF_MEMORY;
+            } else {
+                st->head = c = nc;
+                r = msgGetJSONPropValuesLocked(tf->msg, (const uchar *)p, n + 1, key, (uchar *)c->data, c->cap, off,
+                                               len, TF_VALUES_MAX, &cnt, &need);
+            }
+        }
+        if (!tf->locked) MsgUnlock(tf->msg);
+        if (r != RS_RET_OK) return -1;
+        char *const base = c->data + c->used;
+        c->used += need;
+        /* the entries, aligned, after the text */
+        const size_t keep = cnt < TF_VALUES_MAX ? cnt : TF_VALUES_MAX;
+        const size_t al = offsetof(
+                         struct {
+                             char c;
+                             tf_value_t v;
+                         },
+                         v),
+                     bytes = keep * sizeof(tf_value_t);
+        size_t at = (c->used + al - 1) & ~(al - 1);
+        if (at > c->cap || c->cap - at < bytes) {
+            tf_chunk_t *const nc = tf_chunk_new(bytes > TF_CHUNK ? bytes : TF_CHUNK, c);
+            if (nc == NULL) return -1;
+            st->head = c = nc;
+            at = 0;
+        }
+        tf_value_t *const tv = (tf_value_t *)(void *)(c->data + at);
+        for (size_t i = 0; i < keep; ++i) {
+            tv[i].val = base + off[i];
+            tv[i].len = len[i];
+        }
+        c->used = at + bytes;
+        if (m == NULL) {
+            const size_t out = keep < max ? keep : max;
+            for (size_t i = 0; i < out; ++i) {
+                vals[i] = tv[i].val;
+                lens[i] = tv[i].len;
+            }
+            return cnt > INT_MAX ? INT_MAX : (int)cnt;
+        }
+        m->vgen = st->gen;
+        m->vals = tv;
+        m->nvals = cnt;
+    }
+    const size_t keep = m->nvals < TF_VALUES_MAX ? m->nvals : TF_VALUES_MAX;
+    const size_t out = keep < max ? keep : max;
+    for (size_t i = 0; i < out; ++i) {
+        vals[i] = m->vals[i].val;
+        lens[i] = m->vals[i].len;
+    }
+    return m->nvals > INT_MAX ? INT_MAX : (int)m->nvals;
 }
 
 /* Read the fields in names[0, n) under one mutex hold, so later tf_get()
