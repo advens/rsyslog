@@ -57,6 +57,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <limits.h>
+#include <unistd.h>
 #include <time.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -89,6 +91,11 @@
 #include "mmsigma_atomic.h"
 #include <json.h>
 #include <sigma/event_time.h> /* event-time parse for correlation windows */
+#ifdef ENABLE_OPENSSL
+    #include <openssl/err.h>
+    #include <openssl/evp.h>
+    #include <openssl/pem.h>
+#endif
 
 MODULE_TYPE_OUTPUT
 MODULE_TYPE_NOKEEP
@@ -112,6 +119,9 @@ STATSCOUNTER_DEF(ctrMatchedEvents, mutCtrMatchedEvents)
  * PCRE2 could not compile (a malformed pattern), set on each (re)load, so a
  * non-zero value means some |re: rule is silently not matching. */
 STATSCOUNTER_DEF(ctrReSkipped, mutCtrReSkipped)
+/* artifact.rejected: loads of the rule set or the correlations refused
+ * because verifykey is set and the signature is missing or does not verify. */
+STATSCOUNTER_DEF(ctrArtifactRejected, mutCtrArtifactRejected)
 
 /* hits.truncated: rule-hits left out of $!sigma.rules because more than
  * MMSIGMA_MAX_HITS rules fired on one event ($!sigma.count stays honest, and
@@ -193,6 +203,9 @@ static int bWarnedTurboMissing = 0;
 #define MMSIGMA_DERIVE_SLOTS 16 /* distinct COMPUTED field values held per event */
 #define MMSIGMA_CORR_VAL_ARENA 16384 /* terminated copies of correlation field values, per event */
 #define MMSIGMA_CORR_VAL_MEMO 16 /* field names memoized per event in that arena */
+#define MMSIGMA_SIG_LEN 64 /* Ed25519 signature */
+#define MMSIGMA_ARTIFACT_MAX ((size_t)1 << 30) /* largest artifact read for verification */
+#define MMSIGMA_KEYFILE_MAX ((size_t)1 << 20) /* largest verifykey file */
 
 /* The prevalence table (.prev) is opened through libenrich: mmenrich
  * emits the rarity fact into $! for the enriched output, and mmsigma resolves
@@ -219,6 +232,14 @@ typedef struct _instanceData {
     uchar* dbPath; /* path to the .sigmac artifact (required) */
     uchar* targetPath; /* output JSON path, default "!sigma" */
     sbool reloadOnHup; /* reload artifact on SIGHUP (default: yes) */
+    /* verifykey: PEM file of Ed25519 public keys. When set, the rule set and
+     * the correlations load only with a <file>.sig that one of them verifies.
+     * NULL loads them unsigned. */
+    uchar* verifyKeyPath;
+#ifdef ENABLE_OPENSSL
+    EVP_PKEY** verifyKeys;
+    size_t nVerifyKeys;
+#endif
     /* Current artifact, swapped by db_publish_locked. A replaced db goes on
      * dbRetired and is freed once every reader that could hold it has left
      * doAction (the libenrich reader scheme). */
@@ -322,6 +343,9 @@ static struct cnfparamdescr actpdescr[] = {
     {"database", eCmdHdlrString, 0},
     {"target", eCmdHdlrString, 0},
     {"reloadonhup", eCmdHdlrBinary, 0},
+    /* Ed25519 public keys (PEM); when set, database and corrfile need a
+     * valid detached signature in <file>.sig */
+    {"verifykey", eCmdHdlrString, 0},
     /* folded correlation engine; all OPTIONAL, unset
      * corrfile => correlation disabled, full no-op. */
     {"corrfile", eCmdHdlrString, 0},
@@ -361,11 +385,157 @@ static struct cnfparamdescr actpdescr[] = {
 };
 static struct cnfparamblk actpblk = {CNFPARAMBLK_VERSION, sizeof(actpdescr) / sizeof(struct cnfparamdescr), actpdescr};
 
+/* ---- artifact signatures ---------------------------------------------- */
+
+/* Read a regular file of at most max bytes into a malloc'd buffer with a NUL
+ * after the last byte (not counted in *len). */
+static int mmsigma_read_file(const char* path, uint8_t** out, size_t* len, size_t max) {
+    struct stat sb;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0 || (uint64_t)sb.st_size > (uint64_t)max) {
+        close(fd);
+        return -1;
+    }
+    const size_t n = (size_t)sb.st_size;
+    uint8_t* b = malloc(n + 1);
+    if (b == NULL) {
+        close(fd);
+        return -1;
+    }
+    size_t off = 0;
+    while (off < n) {
+        const ssize_t r = read(fd, b + off, n - off);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        off += (size_t)r;
+    }
+    close(fd);
+    if (off != n) {
+        free(b);
+        return -1;
+    }
+    b[n] = '\0';
+    *out = b;
+    *len = n;
+    return 0;
+}
+
+/* Load the Ed25519 public keys of verifykey. Every PEM block in the file
+ * must be one, so a damaged key is an error instead of a key left out. */
+static rsRetVal mmsigma_load_keys(instanceData* pData) {
+    DEFiRet;
+#ifdef ENABLE_OPENSSL
+    uint8_t* pem = NULL;
+    size_t pemLen = 0;
+    BIO* bio = NULL;
+    size_t blocks = 0;
+    if (mmsigma_read_file((const char*)pData->verifyKeyPath, &pem, &pemLen, MMSIGMA_KEYFILE_MAX) != 0) {
+        LogError(errno, RS_RET_CONFIG_ERROR, "mmsigma: verifykey %s cannot be read", pData->verifyKeyPath);
+        ABORT_FINALIZE(RS_RET_CONFIG_ERROR);
+    }
+    for (const char* q = (const char*)pem; (q = strstr(q, "-----BEGIN ")) != NULL; q++) blocks++;
+    bio = BIO_new_mem_buf(pem, (int)pemLen);
+    if (bio == NULL) ABORT_FINALIZE(RS_RET_OUT_OF_MEMORY);
+    EVP_PKEY* k;
+    while ((k = PEM_read_bio_PUBKEY(bio, NULL, NULL, NULL)) != NULL) {
+        EVP_PKEY** nk = NULL;
+        if (EVP_PKEY_id(k) != EVP_PKEY_ED25519) {
+            EVP_PKEY_free(k);
+            LogError(0, RS_RET_CONFIG_ERROR, "mmsigma: verifykey %s holds a key that is not Ed25519",
+                     pData->verifyKeyPath);
+            ABORT_FINALIZE(RS_RET_CONFIG_ERROR);
+        }
+        nk = realloc(pData->verifyKeys, sizeof(*nk) * (pData->nVerifyKeys + 1));
+        if (nk == NULL) {
+            EVP_PKEY_free(k);
+            ABORT_FINALIZE(RS_RET_OUT_OF_MEMORY);
+        }
+        pData->verifyKeys = nk;
+        pData->verifyKeys[pData->nVerifyKeys++] = k;
+    }
+    if (pData->nVerifyKeys == 0 || pData->nVerifyKeys != blocks) {
+        LogError(0, RS_RET_CONFIG_ERROR, "mmsigma: verifykey %s: %zu of %zu PEM blocks are Ed25519 public keys",
+                 pData->verifyKeyPath, pData->nVerifyKeys, blocks);
+        ABORT_FINALIZE(RS_RET_CONFIG_ERROR);
+    }
+finalize_it:
+    ERR_clear_error();
+    BIO_free(bio);
+    free(pem);
+#else
+    (void)pData;
+    LogError(0, RS_RET_CONFIG_ERROR, "mmsigma: verifykey needs rsyslog built with --enable-openssl");
+    ABORT_FINALIZE(RS_RET_CONFIG_ERROR);
+finalize_it:
+#endif
+    RETiRet;
+}
+
+/* 0 when <path>.sig holds an Ed25519 signature of buf[0..len) that one of
+ * the verifykey keys verifies. */
+static int mmsigma_verify(const instanceData* pData, const char* path, const uint8_t* buf, size_t len) {
+#ifdef ENABLE_OPENSSL
+    char sigPath[PATH_MAX];
+    uint8_t* sig = NULL;
+    size_t sigLen = 0;
+    int ok = 0;
+    const int n = snprintf(sigPath, sizeof(sigPath), "%s.sig", path);
+    if (n > 0 && (size_t)n < sizeof(sigPath) && mmsigma_read_file(sigPath, &sig, &sigLen, MMSIGMA_SIG_LEN) == 0 &&
+        sigLen == MMSIGMA_SIG_LEN) {
+        for (size_t k = 0; k < pData->nVerifyKeys && !ok; k++) {
+            EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+            if (ctx != NULL && EVP_DigestVerifyInit(ctx, NULL, NULL, NULL, pData->verifyKeys[k]) == 1 &&
+                EVP_DigestVerify(ctx, sig, sigLen, buf, len) == 1)
+                ok = 1;
+            EVP_MD_CTX_free(ctx);
+        }
+        ERR_clear_error();
+        if (!ok) LogError(0, RS_RET_ERR, "mmsigma: %s: no key in %s verifies %s", path, pData->verifyKeyPath, sigPath);
+    } else {
+        LogError(0, RS_RET_ERR, "mmsigma: %s: signature %s.sig missing or not %d bytes", path, path, MMSIGMA_SIG_LEN);
+    }
+    free(sig);
+    if (!ok) STATSCOUNTER_INC(ctrArtifactRejected, mutCtrArtifactRejected);
+    return ok ? 0 : -1;
+#else
+    (void)pData;
+    (void)path;
+    (void)buf;
+    (void)len;
+    return -1;
+#endif
+}
+
+/* Read path and check its signature when verifykey is set. The bytes that
+ * verified are the bytes the caller loads, so a file replaced after the
+ * check is never loaded unchecked. */
+static int mmsigma_read_verified(const instanceData* pData, const char* path, uint8_t** buf, size_t* len) {
+    if (mmsigma_read_file(path, buf, len, MMSIGMA_ARTIFACT_MAX) != 0) return -1;
+    if (mmsigma_verify(pData, path, *buf, *len) != 0) {
+        free(*buf);
+        *buf = NULL;
+        return -1;
+    }
+    return 0;
+}
+
 /* ---- artifact (re)loading --------------------------------------------- */
-static mmsigma_db_t* load_sigmac(const char* path) {
+static mmsigma_db_t* load_sigmac(const instanceData* pData, const char* path) {
     mmsigma_db_t* d = calloc(1, sizeof(*d));
     if (d == NULL) return NULL;
-    if (sigma_db_load_file(path, &d->db) != SIGMA_OK) {
+    if (pData->verifyKeyPath == NULL) {
+        if (sigma_db_load_file(path, &d->db) != SIGMA_OK) {
+            free(d);
+            return NULL;
+        }
+        return d;
+    }
+    uint8_t* buf = NULL;
+    size_t len = 0;
+    /* sigma_db_load_buffer keeps buf on success. */
+    if (mmsigma_read_verified(pData, path, &buf, &len) != 0 || sigma_db_load_buffer(buf, len, &d->db) != SIGMA_OK) {
+        free(buf);
         free(d);
         return NULL;
     }
@@ -429,7 +599,7 @@ static void db_leave(mmsigma_reader_t* r) {
  * next check loads again. */
 static rsRetVal reload_db_locked(instanceData* pData, const struct stat* sb) {
     DEFiRet;
-    mmsigma_db_t* d = load_sigmac((const char*)pData->dbPath);
+    mmsigma_db_t* d = load_sigmac(pData, (const char*)pData->dbPath);
     if (d == NULL) {
         LogError(0, RS_RET_ERR, "mmsigma: reload FAILED, keeping current ruleset (%s)", pData->dbPath);
         ABORT_FINALIZE(RS_RET_ERR);
@@ -519,7 +689,16 @@ static int build_corr_engine(instanceData* pData,
                              corr_artifact_t** aOut,
                              corr_load_stats_t* lsOut) {
     struct corr_artifact_view view;
-    corr_artifact_t* art = corr_artifact_load_file((const char*)pData->corrFile, &view);
+    corr_artifact_t* art;
+    if (pData->verifyKeyPath == NULL) {
+        art = corr_artifact_load_file((const char*)pData->corrFile, &view);
+    } else {
+        uint8_t* buf = NULL;
+        size_t len = 0;
+        if (mmsigma_read_verified(pData, (const char*)pData->corrFile, &buf, &len) != 0) return -1;
+        art = corr_artifact_parse((const char*)buf, len, &view);
+        free(buf);
+    }
     if (art == NULL) return -1;
     corr_engine_t* eng = corr_engine_new(view.rules, view.n, corr_caps_from(pData));
     if (eng == NULL) {
@@ -1230,6 +1409,11 @@ BEGINcreateInstance
     pData->dbPath = NULL;
     pData->targetPath = NULL;
     pData->reloadOnHup = 1;
+    pData->verifyKeyPath = NULL;
+#ifdef ENABLE_OPENSSL
+    pData->verifyKeys = NULL;
+    pData->nVerifyKeys = 0;
+#endif
     pData->dbCur = NULL;
     pData->dbGp = 1;
     pData->dbGen = 0;
@@ -1335,6 +1519,14 @@ BEGINfreeInstance
     pData->contribInput = NULL;
     free(pData->prevPath);
     pData->prevPath = NULL;
+#ifdef ENABLE_OPENSSL
+    for (size_t k = 0; k < pData->nVerifyKeys; k++) EVP_PKEY_free(pData->verifyKeys[k]);
+    free(pData->verifyKeys);
+    pData->verifyKeys = NULL;
+    pData->nVerifyKeys = 0;
+#endif
+    free(pData->verifyKeyPath);
+    pData->verifyKeyPath = NULL;
 ENDfreeInstance
 
 BEGINfreeWrkrInstance
@@ -1383,6 +1575,8 @@ BEGINnewActInst
             pData->targetPath = (uchar*)es_str2cstr(pvals[i].val.d.estr, NULL);
         } else if (!strcmp(actpblk.descr[i].name, "reloadonhup")) {
             pData->reloadOnHup = (sbool)pvals[i].val.d.n;
+        } else if (!strcmp(actpblk.descr[i].name, "verifykey")) {
+            pData->verifyKeyPath = (uchar*)es_str2cstr(pvals[i].val.d.estr, NULL);
         } else if (!strcmp(actpblk.descr[i].name, "corrfile")) {
             pData->corrFile = (uchar*)es_str2cstr(pvals[i].val.d.estr, NULL);
         } else if (!strcmp(actpblk.descr[i].name, "corrmaxgroups")) {
@@ -1461,13 +1655,14 @@ BEGINnewActInst
     }
 
     if (pData->targetPath == NULL) pData->targetPath = (uchar*)strdup("!sigma");
+    if (pData->verifyKeyPath != NULL) CHKiRet(mmsigma_load_keys(pData));
 
     /* Initial load. A missing/invalid artifact is non-fatal: the instance may
      * start before the ruleset file exists; a later SIGHUP/mtime check loads it. */
     if (pData->dbPath != NULL) {
         struct stat sb;
         const int have_sb = stat((const char*)pData->dbPath, &sb) == 0;
-        mmsigma_db_t* db = load_sigmac((const char*)pData->dbPath);
+        mmsigma_db_t* db = load_sigmac(pData, (const char*)pData->dbPath);
         if (db != NULL) {
             /* single-threaded: no worker exists yet */
             db_publish_locked(pData, db);
@@ -1488,11 +1683,14 @@ BEGINnewActInst
      * may start before the artifact exists; a later SIGHUP/mtime check loads it. */
     if (pData->corrFile != NULL) {
         struct stat sb;
-        if (stat((const char*)pData->corrFile, &sb) == 0) pData->corrMtime = sb.st_mtime;
+        const int have_sb = stat((const char*)pData->corrFile, &sb) == 0;
         corr_engine_t* eng = NULL;
         corr_artifact_t* art = NULL;
         corr_load_stats_t ls;
         if (build_corr_engine(pData, &eng, &art, &ls) == 0) {
+            /* Only a load advances the watermark, so a file that is not
+             * valid yet (a signature still to come) is retried. */
+            if (have_sb) pData->corrMtime = sb.st_mtime;
             pData->corrEngine = eng;
             pData->corrArtifact = art;
             pData->corrLoadAccum.rules_rejected += ls.rules_rejected;
@@ -1839,6 +2037,7 @@ BEGINdbgPrintInstInfo
     dbgprintf("\tdatabase='%s'\n", pData->dbPath);
     dbgprintf("\ttarget='%s'\n", pData->targetPath);
     dbgprintf("\treloadOnHup=%s\n", pData->reloadOnHup ? "enabled" : "disabled");
+    dbgprintf("\tverifykey='%s'\n", pData->verifyKeyPath ? (char*)pData->verifyKeyPath : "(unsigned artifacts)");
     dbgprintf("\tcorrfile='%s'\n", pData->corrFile ? (char*)pData->corrFile : "(disabled)");
 ENDdbgPrintInstInfo
 
@@ -1888,6 +2087,9 @@ BEGINmodInit()
     STATSCOUNTER_INIT(ctrReSkipped, mutCtrReSkipped);
     CHKiRet(statsobj.AddCounter(mmsigmaStats, UCHAR_CONSTANT("regex.skipped"), ctrType_IntCtr, CTR_FLAG_NONE,
                                 &ctrReSkipped));
+    STATSCOUNTER_INIT(ctrArtifactRejected, mutCtrArtifactRejected);
+    CHKiRet(statsobj.AddCounter(mmsigmaStats, UCHAR_CONSTANT("artifact.rejected"), ctrType_IntCtr, CTR_FLAG_RESETTABLE,
+                                &ctrArtifactRejected));
     /* hits.truncated: incremented live per over-cap event (resettable). */
     STATSCOUNTER_INIT(ctrHitsTruncated, mutCtrHitsTruncated);
     CHKiRet(statsobj.AddCounter(mmsigmaStats, UCHAR_CONSTANT("hits.truncated"), ctrType_IntCtr, CTR_FLAG_RESETTABLE,

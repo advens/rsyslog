@@ -55,12 +55,15 @@ Main Features
 - Rarity fields from a libenrich prevalence table.
 - Rule set, correlations and prevalence table reload on HUP or when the
   file changes, without dropping messages.
+- Optional Ed25519 signatures on the rule set and the correlations.
 
 Requirements
 ============
 
 - libsigma 4.3.0 or later.
 - libenrich, for :ref:`param-mmsigma-prevalence_db`.
+- rsyslog built with ``--enable-openssl``, for
+  :ref:`param-mmsigma-verifykey`.
 - liblognorm with turbo support is recommended (see :doc:`mmnormalize`).
 
 Build rsyslog with ``--enable-mmsigma``.
@@ -92,6 +95,10 @@ Action Parameters
         :end-before: .. summary-end
    * - :ref:`param-mmsigma-reloadonhup`
      - .. include:: ../../reference/parameters/mmsigma-reloadonhup.rst
+        :start-after: .. summary-start
+        :end-before: .. summary-end
+   * - :ref:`param-mmsigma-verifykey`
+     - .. include:: ../../reference/parameters/mmsigma-verifykey.rst
         :start-after: .. summary-start
         :end-before: .. summary-end
    * - :ref:`param-mmsigma-prevalence_db`
@@ -165,6 +172,7 @@ Action Parameters
    ../../reference/parameters/mmsigma-database
    ../../reference/parameters/mmsigma-target
    ../../reference/parameters/mmsigma-reloadonhup
+   ../../reference/parameters/mmsigma-verifykey
    ../../reference/parameters/mmsigma-prevalence_db
    ../../reference/parameters/mmsigma-corrfile
    ../../reference/parameters/mmsigma-corrmaxgroups
@@ -232,6 +240,37 @@ When a correlation fires, mmsigma writes ``$!sigma_correlation``:
 them. ``remote`` is true when the group's state includes partials from
 another collector.
 
+.. _mmsigma-signing:
+
+Signed artifacts
+================
+
+mmsigma runs whatever rule set it loads, so a writable rule file is a
+way to change detection. With :ref:`param-mmsigma-verifykey`, mmsigma
+loads the rule set and the correlations only when they carry an Ed25519
+signature from a known key. Signing happens where the rules are
+compiled; the collectors only hold public keys.
+
+Create a signing key once, and keep the private key off the collectors:
+
+.. code-block:: shell
+
+   openssl genpkey -algorithm ed25519 -out sigma-sign.key
+   openssl pkey -in sigma-sign.key -pubout -out sigma-sign.pub
+
+Sign each artifact after it is compiled (OpenSSL 3.0 or later):
+
+.. code-block:: shell
+
+   openssl pkeyutl -sign -rawin -inkey sigma-sign.key \
+       -in rules.sigmac -out rules.sigmac.sig
+   openssl pkeyutl -sign -rawin -inkey sigma-sign.key \
+       -in rules.corr.json -out rules.corr.json.sig
+
+Deploy ``sigma-sign.pub`` to the collectors and the ``.sig`` files next
+to the artifacts. To rotate, add the new public key to the file, sign
+with the new key, then remove the old key.
+
 .. _mmsigma-ring:
 
 Correlation across collectors
@@ -283,6 +322,10 @@ for correlation state carry their total across reloads.
    * - ``regex.skipped``
      - Regular expressions in the current rule set that failed to
        compile. Those rules never match.
+   * - ``artifact.rejected``
+     - Loads of the rule set or the correlations refused because the
+       signature is missing or does not verify
+       (:ref:`param-mmsigma-verifykey`).
    * - ``hits.truncated``
      - Rules that fired but were left out of ``rules`` (more than 64 on
        one message).
@@ -351,7 +394,8 @@ Detection on one collector
    action(type="mmnormalize" rulebase="/etc/rsyslog.d/ecs.rb" turbo="on")
    action(type="mmsigma"
           database="/var/lib/sigma/rules.sigmac"
-          corrfile="/var/lib/sigma/rules.corr.json")
+          corrfile="/var/lib/sigma/rules.corr.json"
+          verifykey="/etc/rsyslog.d/sigma-sign.pub")
 
    if exists($!sigma) or exists($!sigma_correlation) then {
        action(type="omfile" file="/var/log/detections.json"
@@ -419,8 +463,9 @@ Notes
 
 - A reload of :ref:`param-mmsigma-corrfile` starts every correlation
   window from empty.
-- mmsigma does not check where a ``.sigmac`` or ``rules.corr.json`` file
-  comes from. Keep them writable only by the account that deploys them.
+- Without :ref:`param-mmsigma-verifykey`, mmsigma does not check where
+  a ``.sigmac`` or ``rules.corr.json`` file comes from. Keep them
+  writable only by the account that deploys them either way.
 
 See also
 ========

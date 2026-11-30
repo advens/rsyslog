@@ -969,6 +969,7 @@ EXTRA_DIST = \
     source/reference/parameters/mmsigma-target.rst \
     source/reference/parameters/mmsigma-timestampfield.rst \
     source/reference/parameters/mmsigma-uselogtimestamp.rst \
+    source/reference/parameters/mmsigma-verifykey.rst \
     source/reference/parameters/mmsnmptrapd-severitymapping.rst \
     source/reference/parameters/mmsnmptrapd-tag.rst \
     source/reference/parameters/mmtaghostname-forcelocalhostname.rst \
