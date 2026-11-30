@@ -227,6 +227,7 @@ EXTRA_DIST = \
     source/configuration/modules/mmrfc5424addhmac.rst \
     source/configuration/modules/mmrm1stspace.rst \
     source/configuration/modules/mmsequence.rst \
+    source/configuration/modules/mmsigma.rst \
     source/configuration/modules/mmsnareparse.rst \
     source/configuration/modules/mmsnmptrapd.rst \
     source/configuration/modules/mmtaghostname.rst \
@@ -949,6 +950,24 @@ EXTRA_DIST = \
     source/reference/parameters/mmrfc5424addhmac-hashfunction.rst \
     source/reference/parameters/mmrfc5424addhmac-key.rst \
     source/reference/parameters/mmrfc5424addhmac-sd-id.rst \
+    source/reference/parameters/mmsigma-contribinput.rst \
+    source/reference/parameters/mmsigma-contribinput-authenticated.rst \
+    source/reference/parameters/mmsigma-corrfile.rst \
+    source/reference/parameters/mmsigma-corrmaxahead.rst \
+    source/reference/parameters/mmsigma-corrmaxbehind.rst \
+    source/reference/parameters/mmsigma-corrmaxdistinct.rst \
+    source/reference/parameters/mmsigma-corrmaxeventspergroup.rst \
+    source/reference/parameters/mmsigma-corrmaxgroups.rst \
+    source/reference/parameters/mmsigma-database.rst \
+    source/reference/parameters/mmsigma-mode.rst \
+    source/reference/parameters/mmsigma-origin.rst \
+    source/reference/parameters/mmsigma-peercount.rst \
+    source/reference/parameters/mmsigma-peerindex.rst \
+    source/reference/parameters/mmsigma-prevalence_db.rst \
+    source/reference/parameters/mmsigma-reloadonhup.rst \
+    source/reference/parameters/mmsigma-target.rst \
+    source/reference/parameters/mmsigma-timestampfield.rst \
+    source/reference/parameters/mmsigma-uselogtimestamp.rst \
     source/reference/parameters/mmsnmptrapd-severitymapping.rst \
     source/reference/parameters/mmsnmptrapd-tag.rst \
     source/reference/parameters/mmtaghostname-forcelocalhostname.rst \
