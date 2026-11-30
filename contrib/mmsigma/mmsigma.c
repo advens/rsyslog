@@ -86,7 +86,6 @@
 #include <sigma/classify_corr.h> /* libsigma correlator */
 #include <sigma/corr_format.h> /* rules.corr.json loader (the only json-dep part) */
 #include <sigma/contrib_wire.h> /* $!sigma_contribution JSON */
-#include "mmsigma_contrib.h" /* what an emitted partial carries */
 #include "mmsigma_atomic.h"
 #include <json.h>
 #include <sigma/event_time.h> /* event-time parse for correlation windows */
@@ -674,7 +673,7 @@ static void mmsigma_emit_contribs(
         if (!r || corr_rule_hits(r, rids, n_rids) == 0) continue;
         kind = corr_contrib_kind_for(r->type);
         if (kind < 0) continue;
-        gfields = mmsigma_contrib_group_fields(r, rids, n_rids);
+        gfields = corr_rule_group_fields(r, rids, n_rids);
         for (g = 0; g < r->n_group_by && g < CORR_MAX_GROUP_FIELDS; g++) {
             gvals[g] = gfields != NULL ? mmsigma_corr_field_fn(fc, gfields[g]) : NULL;
             if (gvals[g] == NULL) break;
@@ -692,7 +691,7 @@ static void mmsigma_emit_contribs(
         /* Send no value the owner's engine would skip on a local event. */
         if (kind == (int)CORR_CONTRIB_SUM) {
             const char* vs = r->value_field ? mmsigma_corr_field_fn(fc, r->value_field) : NULL;
-            if (!mmsigma_contrib_number(vs, &c.numeric)) continue;
+            if (!corr_value_number(vs, &c.numeric)) continue;
             c.count = 1;
         }
         if (kind == (int)CORR_CONTRIB_DISTINCT) {
