@@ -177,11 +177,18 @@ STATSCOUNTER_DEF(ctrCorrHotkeyFallback, mutCorrHotkeyFallback)
 STATSCOUNTER_DEF(ctrCorrGroupbyTruncated, mutCorrGroupbyTruncated)
 STATSCOUNTER_DEF(ctrCorrBaserulesTruncated, mutCorrBaserulesTruncated)
 STATSCOUNTER_DEF(ctrCorrRidsDropped, mutCorrRidsDropped)
+/* corr.memory.bytes: bytes of correlation group state now (a level, not a
+ * total). corr.memory.evicted: groups evicted to stay under corrmaxbytes. */
+STATSCOUNTER_DEF(ctrCorrMemBytes, mutCorrMemBytes)
+STATSCOUNTER_DEF(ctrCorrMemEvicted, mutCorrMemEvicted)
 
 static int bWarnedTurboMissing = 0;
 
 #define MMSIGMA_RELOAD_EVERY 100 /* piggyback mtime check cadence */
 #define MMSIGMA_MAX_HITS 64
+/* corrmaxbytes default: what the correlation engine may keep for group state,
+ * across all correlations. 0 removes the bound. */
+#define MMSIGMA_CORR_MAX_BYTES ((int64_t)256 * 1024 * 1024)
 #define MMSIGMA_MAX_FIRES 32 /* fired correlations captured per event */
 #define MMSIGMA_DERIVE_SLOTS 16 /* distinct COMPUTED field values held per event */
 #define MMSIGMA_CORR_VAL_ARENA 16384 /* terminated copies of correlation field values, per event */
@@ -255,6 +262,8 @@ typedef struct _instanceData {
     uchar* tsField; /* parsed event-time field name; default "@timestamp" */
     /* Accepted event-time skew around the receive time, seconds. */
     int corrMaxAhead;
+    /* corrmaxbytes: engine-wide budget for correlation group state. */
+    int64_t corrMaxBytes;
     int corrMaxBehind;
     int corrMode; /* 0 = match (default), 1 = contribution ingest */
     int peerIndex; /* this node's index in the owner ring */
@@ -272,6 +281,7 @@ typedef struct _instanceData {
      * corrLoadAccum sums every successful load's loader tallies.  Mutated only
      * under corrRwlock write-held (or at single-threaded startup). */
     corr_stats_t corrStatsBase;
+    uint64_t corrMemEvictedBase; /* corr.memory.evicted of retired engines */
     corr_load_stats_t corrLoadAccum;
 
     /* Prevalence image, written by another process. HUP reloads it, and so does
@@ -326,6 +336,10 @@ static struct cnfparamdescr actpdescr[] = {
     /* event time is clamped to [receive - corrmaxbehind, receive + corrmaxahead] */
     {"corrmaxahead", eCmdHdlrNonNegInt, 0},
     {"corrmaxbehind", eCmdHdlrNonNegInt, 0},
+    /* bytes of group state the correlator keeps across all correlations
+     * (default 256m, 0 = no bound); over it, a correlation evicts its own
+     * least-progressed groups */
+    {"corrmaxbytes", eCmdHdlrSize, 0},
     /* prevalence rarity table; unset => rarity fields never resolve. */
     {"prevalence_db", eCmdHdlrString, 0},
     /* match (default) evaluates .sigmac + maybe emits
@@ -512,6 +526,11 @@ static int build_corr_engine(instanceData* pData,
         corr_artifact_free(art);
         return -1;
     }
+    if (corr_engine_set_memory(eng, (size_t)pData->corrMaxBytes) != 0) {
+        corr_engine_free(eng);
+        corr_artifact_free(art);
+        return -1;
+    }
     if (corr_wants_clock(pData) && corr_engine_set_clock(eng, mmsigma_corr_clock, NULL, (double)pData->corrMaxAhead,
                                                          (double)pData->corrMaxBehind) != 0) {
         corr_engine_free(eng);
@@ -573,6 +592,12 @@ static void publish_corr_stats(instanceData* pData) {
     ctrCorrGroupbyTruncated = ld->groupby_truncated;
     ctrCorrBaserulesTruncated = ld->baserules_truncated;
     ctrCorrRidsDropped = ld->rids_dropped;
+    {
+        uint64_t bytes = 0, evicted = 0;
+        if (pData->corrEngine != NULL) corr_engine_memory_stats(pData->corrEngine, &bytes, &evicted);
+        ctrCorrMemBytes = bytes;
+        ctrCorrMemEvicted = pData->corrMemEvictedBase + evicted;
+    }
     pthread_rwlock_unlock(&pData->corrRwlock);
 }
 
@@ -599,6 +624,9 @@ static rsRetVal reloadCorrEngine(instanceData* pData) {
         corr_stats_t s;
         corr_engine_stats(oldEng, &s);
         corr_stats_accum(&pData->corrStatsBase, &s);
+        uint64_t evicted = 0;
+        corr_engine_memory_stats(oldEng, NULL, &evicted);
+        pData->corrMemEvictedBase += evicted;
     }
     pData->corrLoadAccum.rules_rejected += ls.rules_rejected;
     pData->corrLoadAccum.groupby_truncated += ls.groupby_truncated;
@@ -1218,6 +1246,7 @@ BEGINcreateInstance
     pData->corrMaxDistinct = 0;
     pData->corrMaxEventsPerGroup = 0;
     pData->corrMaxAhead = 5;
+    pData->corrMaxBytes = MMSIGMA_CORR_MAX_BYTES;
     pData->corrMaxBehind = 3600;
     pData->useLogTimestamp = 1; /* event-time windows; missing ts falls back */
     pData->tsField = NULL;
@@ -1230,6 +1259,7 @@ BEGINcreateInstance
     pData->prevPath = NULL;
     pData->prev = NULL;
     memset(&pData->corrStatsBase, 0, sizeof(pData->corrStatsBase));
+    pData->corrMemEvictedBase = 0;
     memset(&pData->corrLoadAccum, 0, sizeof(pData->corrLoadAccum));
     pthread_rwlock_init(&pData->corrRwlock, NULL);
 ENDcreateInstance
@@ -1367,6 +1397,8 @@ BEGINnewActInst
             pData->corrMaxAhead = (int)pvals[i].val.d.n;
         } else if (!strcmp(actpblk.descr[i].name, "corrmaxbehind")) {
             pData->corrMaxBehind = (int)pvals[i].val.d.n;
+        } else if (!strcmp(actpblk.descr[i].name, "corrmaxbytes")) {
+            pData->corrMaxBytes = pvals[i].val.d.n;
         } else if (!strcmp(actpblk.descr[i].name, "prevalence_db")) {
             pData->prevPath = (uchar*)es_str2cstr(pvals[i].val.d.estr, NULL);
         } else if (!strcmp(actpblk.descr[i].name, "timestampfield")) {
@@ -1923,6 +1955,8 @@ BEGINmodInit()
     MMSIGMA_ADD_CORR_CTR(ctrCorrGroupbyTruncated, mutCorrGroupbyTruncated, "corr.groupby.truncated");
     MMSIGMA_ADD_CORR_CTR(ctrCorrBaserulesTruncated, mutCorrBaserulesTruncated, "corr.baserules.truncated");
     MMSIGMA_ADD_CORR_CTR(ctrCorrRidsDropped, mutCorrRidsDropped, "corr.rids.dropped");
+    MMSIGMA_ADD_CORR_CTR(ctrCorrMemBytes, mutCorrMemBytes, "corr.memory.bytes");
+    MMSIGMA_ADD_CORR_CTR(ctrCorrMemEvicted, mutCorrMemEvicted, "corr.memory.evicted");
 #undef MMSIGMA_ADD_CORR_CTR
     CHKiRet(statsobj.ConstructFinalize(mmsigmaStats));
 ENDmodInit

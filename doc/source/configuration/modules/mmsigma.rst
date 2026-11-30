@@ -130,6 +130,10 @@ Action Parameters
      - .. include:: ../../reference/parameters/mmsigma-corrmaxbehind.rst
         :start-after: .. summary-start
         :end-before: .. summary-end
+   * - :ref:`param-mmsigma-corrmaxbytes`
+     - .. include:: ../../reference/parameters/mmsigma-corrmaxbytes.rst
+        :start-after: .. summary-start
+        :end-before: .. summary-end
    * - :ref:`param-mmsigma-mode`
      - .. include:: ../../reference/parameters/mmsigma-mode.rst
         :start-after: .. summary-start
@@ -170,6 +174,7 @@ Action Parameters
    ../../reference/parameters/mmsigma-timestampfield
    ../../reference/parameters/mmsigma-corrmaxahead
    ../../reference/parameters/mmsigma-corrmaxbehind
+   ../../reference/parameters/mmsigma-corrmaxbytes
    ../../reference/parameters/mmsigma-mode
    ../../reference/parameters/mmsigma-peercount
    ../../reference/parameters/mmsigma-peerindex
@@ -304,6 +309,11 @@ for correlation state carry their total across reloads.
      - Values evicted by :ref:`param-mmsigma-corrmaxdistinct`.
    * - ``corr.events.overwritten``
      - Events overwritten by :ref:`param-mmsigma-corrmaxeventspergroup`.
+   * - ``corr.memory.bytes``
+     - Bytes of correlation group state now, a level rather than a
+       total.
+   * - ``corr.memory.evicted``
+     - Groups evicted to stay under :ref:`param-mmsigma-corrmaxbytes`.
    * - ``corr.hotkey.fallback``
      - Overwrites on a group that filled in less than half its window.
    * - ``corr.fires.suppressed``, ``corr.fires.truncated``
