@@ -338,6 +338,13 @@ typedef struct msgJSONKey {
  * @brief Prepare @p key for reads of the $! path name[0, nameLen).
  */
 void msgJSONKeyInit(msgJSONKey_t *key, const uchar *name, size_t nameLen);
+/* What a $! path holds, as msgGetJSONPropStrLocked() saw it. */
+typedef enum msgJSONLeaf {
+    MSG_JSON_LEAF_ABSENT = 0, /* nothing at the path */
+    MSG_JSON_LEAF_SCALAR, /* a string, number or boolean */
+    MSG_JSON_LEAF_ARRAY, /* an array: msgGetJSONPropValuesLocked() reads it */
+    MSG_JSON_LEAF_OTHER /* an object or null */
+} msgJSONLeaf_t;
 /**
  * @brief msgGetJSONPropStr() for a caller that holds @p pMsg's mutex.
  *
@@ -345,6 +352,11 @@ void msgJSONKeyInit(msgJSONKey_t *key, const uchar *name, size_t nameLen);
  * caller must not call anything that takes the mutex (msgAddJSON(), property
  * getters) until it unlocks. @p key is NULL, or was built by msgJSONKeyInit()
  * for this same name; a key built for a name of another length is ignored.
+ *
+ * @param leaf  NULL, or receives what the path holds: MSG_JSON_LEAF_SCALAR
+ *              with RS_RET_OK or RS_RET_PROVIDED_BUFFER_TOO_SMALL, and
+ *              MSG_JSON_LEAF_ABSENT, _ARRAY or _OTHER with RS_RET_NOT_FOUND.
+ *              Any other return leaves MSG_JSON_LEAF_ABSENT.
  */
 rsRetVal msgGetJSONPropStrLocked(smsg_t *pMsg,
                                  const uchar *name,
@@ -352,9 +364,43 @@ rsRetVal msgGetJSONPropStrLocked(smsg_t *pMsg,
                                  const msgJSONKey_t *key,
                                  uchar *buf,
                                  size_t bufLen,
-                                 size_t *valLen);
+                                 size_t *valLen,
+                                 msgJSONLeaf_t *leaf);
     /* Lets a module check at build time that the core has msgGetJSONPropStr(). */
     #define RS_HAVE_MSG_GET_JSON_PROP_STR 1
+/**
+ * @brief Copy the text of each scalar value at a $! path.
+ *
+ * Reads the path as msgGetJSONPropStrLocked() does, with the same mutex,
+ * key and snapshot rules. A scalar gives one value. An array gives each of
+ * its string, number and boolean elements, in order, as a template renders
+ * them; objects, arrays and nulls inside it are skipped.
+ *
+ * @param buf  receives the values, each NUL-terminated
+ * @param bufLen  size of buf
+ * @param off  NULL when max is 0, else receives the offset in buf of each
+ *             of the first min(*n, max) values
+ * @param len  NULL when max is 0, else receives their lengths
+ * @param max  entries off and len have room for
+ * @param n  receives the number of values, which may exceed max
+ * @param need  receives the bytes the first min(*n, max) values take in buf
+ * @return RS_RET_OK; RS_RET_NOT_FOUND with *n = 0 when the path is absent,
+ *         null or an object; RS_RET_PROVIDED_BUFFER_TOO_SMALL when *need
+ *         exceeds bufLen; RS_RET_INVALID_PARAMS; RS_RET_OUT_OF_MEMORY.
+ */
+rsRetVal msgGetJSONPropValuesLocked(smsg_t *pMsg,
+                                    const uchar *name,
+                                    size_t nameLen,
+                                    const msgJSONKey_t *key,
+                                    uchar *buf,
+                                    size_t bufLen,
+                                    size_t *off,
+                                    size_t *len,
+                                    size_t max,
+                                    size_t *n,
+                                    size_t *need);
+    /* Lets a module check at build time that the core has msgGetJSONPropValuesLocked(). */
+    #define RS_HAVE_MSG_GET_JSON_PROP_VALUES 1
 rsRetVal msgAddMetadata(smsg_t *msg, uchar *metaname, uchar *metaval);
 rsRetVal msgAddMultiMetadata(smsg_t *msg, const uchar **metaname, const uchar **metaval, const int count);
 rsRetVal MsgGetSeverity(smsg_t *pThis, int *piSeverity);

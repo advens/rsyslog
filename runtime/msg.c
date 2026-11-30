@@ -3700,20 +3700,25 @@ finalize_it:
 }
 
 
-rsRetVal msgGetJSONPropStrLocked(smsg_t *const pMsg,
-                                 const uchar *const name,
-                                 const size_t nameLen,
-                                 const msgJSONKey_t *const key,
-                                 uchar *const buf,
-                                 const size_t bufLen,
-                                 size_t *const valLen) {
-    struct json_object *parent, *leafnode;
-    const char *val = NULL;
-    size_t vlen = 0;
+/* Finds what the $! path name[0, nameLen) holds, for msgGetJSONPropStrLocked()
+ * and msgGetJSONPropValuesLocked(). On RS_RET_OK either *val and *vlen hold a
+ * scalar read from the turbo snapshot and *node is NULL, or *node is the tree
+ * node at the path (NULL for a JSON null) and *val is NULL. The caller holds
+ * the message mutex; *val and *node stay valid until it unlocks. */
+static rsRetVal msgJSONPropFind(smsg_t *const pMsg,
+                                const uchar *const name,
+                                const size_t nameLen,
+                                const msgJSONKey_t *const key,
+                                const char **const val,
+                                size_t *const vlen,
+                                struct json_object **const node) {
+    struct json_object *parent;
     uchar *leaf;
     DEFiRet;
 
-    if (name[0] != '!' || nameLen < 2 || nameLen > INT_MAX || bufLen == 0) return RS_RET_INVALID_PARAMS;
+    *val = NULL;
+    *vlen = 0;
+    *node = NULL;
 #ifdef HAVE_LOGNORM_TURBO
     if (pMsg->turbo_result != NULL && pMsg->turbo_result_get_str != NULL) {
         const uchar *tval;
@@ -3729,12 +3734,12 @@ rsRetVal msgGetJSONPropStrLocked(smsg_t *const pMsg,
             switch (pMsg->turbo_result_get_str(pMsg->turbo_result, name, (int)nameLen, &tval, &tlen)) {
                 case 0: /* a string */
                 case 2: /* an integer, in decimal */
-                    val = (const char *)tval;
-                    vlen = (size_t)tlen;
-                    goto copy;
+                    *val = (const char *)tval;
+                    *vlen = (size_t)tlen;
+                    FINALIZE;
                 case -1: /* nothing at the path */
                     ABORT_FINALIZE(RS_RET_NOT_FOUND);
-                default: /* another form: the tree built from the snapshot says */
+                default: /* another form (a json-typed capture, for one): the tree built from the snapshot says */
                     break;
             }
         }
@@ -3749,33 +3754,131 @@ rsRetVal msgGetJSONPropStrLocked(smsg_t *const pMsg,
     iRet = jsonPathFindParent(pMsg->json, (uchar *)name, leaf, &parent, 0);
     if (iRet == RS_RET_JNAME_INVALID) iRet = RS_RET_NOT_FOUND; /* a parent is missing or not an object */
     if (iRet != RS_RET_OK) FINALIZE;
-    if (!jsonVarExtract(parent, (const char *)leaf, &leafnode) || leafnode == NULL) ABORT_FINALIZE(RS_RET_NOT_FOUND);
-    switch (json_object_get_type(leafnode)) {
+    if (!jsonVarExtract(parent, (const char *)leaf, node)) ABORT_FINALIZE(RS_RET_NOT_FOUND);
+
+finalize_it:
+    RETiRet;
+}
+
+/* The text a template prints for a scalar tree node (same formatter), or
+ * NULL for a null, an object or an array. */
+static const char *msgJSONScalarText(struct json_object *const node, size_t *const len) {
+    const char *t;
+    switch (json_object_get_type(node)) {
         case json_type_string:
-            val = json_object_get_string(leafnode);
-            vlen = (size_t)json_object_get_string_len(leafnode);
-            break;
+            *len = (size_t)json_object_get_string_len(node);
+            return json_object_get_string(node);
         case json_type_int:
         case json_type_boolean:
         case json_type_double:
-            /* the text a template prints for a scalar (same formatter) */
-            val = jsonToString(leafnode);
-            if (val == NULL) ABORT_FINALIZE(RS_RET_NOT_FOUND);
-            vlen = strlen(val);
-            break;
+            t = jsonToString(node);
+            if (t != NULL) *len = strlen(t);
+            return t;
         case json_type_null:
         case json_type_object:
         case json_type_array:
         default:
-            ABORT_FINALIZE(RS_RET_NOT_FOUND);
+            return NULL;
     }
-#ifdef HAVE_LOGNORM_TURBO
-copy:
-#endif
+}
+
+rsRetVal msgGetJSONPropStrLocked(smsg_t *const pMsg,
+                                 const uchar *const name,
+                                 const size_t nameLen,
+                                 const msgJSONKey_t *const key,
+                                 uchar *const buf,
+                                 const size_t bufLen,
+                                 size_t *const valLen,
+                                 msgJSONLeaf_t *const leaf) {
+    struct json_object *node;
+    const char *val;
+    size_t vlen;
+    DEFiRet;
+
+    if (leaf != NULL) *leaf = MSG_JSON_LEAF_ABSENT;
+    if (name[0] != '!' || nameLen < 2 || nameLen > INT_MAX || bufLen == 0) return RS_RET_INVALID_PARAMS;
+    CHKiRet(msgJSONPropFind(pMsg, name, nameLen, key, &val, &vlen, &node));
+    if (val == NULL) {
+        if (node == NULL) {
+            if (leaf != NULL) *leaf = MSG_JSON_LEAF_OTHER; /* a JSON null */
+            ABORT_FINALIZE(RS_RET_NOT_FOUND);
+        }
+        val = msgJSONScalarText(node, &vlen);
+        if (val == NULL) {
+            if (leaf != NULL)
+                *leaf = json_object_is_type(node, json_type_array) ? MSG_JSON_LEAF_ARRAY : MSG_JSON_LEAF_OTHER;
+            ABORT_FINALIZE(RS_RET_NOT_FOUND);
+        }
+    }
+    if (leaf != NULL) *leaf = MSG_JSON_LEAF_SCALAR;
     *valLen = vlen;
     if (vlen >= bufLen) ABORT_FINALIZE(RS_RET_PROVIDED_BUFFER_TOO_SMALL);
     memcpy(buf, val, vlen);
     buf[vlen] = '\0';
+
+finalize_it:
+    RETiRet;
+}
+
+rsRetVal msgGetJSONPropValuesLocked(smsg_t *const pMsg,
+                                    const uchar *const name,
+                                    const size_t nameLen,
+                                    const msgJSONKey_t *const key,
+                                    uchar *const buf,
+                                    const size_t bufLen,
+                                    size_t *const off,
+                                    size_t *const len,
+                                    const size_t max,
+                                    size_t *const n,
+                                    size_t *const need) {
+    struct json_object *node;
+    const char *val;
+    size_t vlen, count = 0, used = 0;
+    DEFiRet;
+
+    *n = 0;
+    *need = 0;
+    if (name[0] != '!' || nameLen < 2 || nameLen > INT_MAX || (max > 0 && (off == NULL || len == NULL)))
+        return RS_RET_INVALID_PARAMS;
+    CHKiRet(msgJSONPropFind(pMsg, name, nameLen, key, &val, &vlen, &node));
+    if (val == NULL && node == NULL) ABORT_FINALIZE(RS_RET_NOT_FOUND); /* a JSON null */
+    if (val == NULL && json_object_is_type(node, json_type_array)) {
+        const size_t alen = json_object_array_length(node);
+        for (size_t i = 0; i < alen; ++i) {
+            struct json_object *const el = json_object_array_get_idx(node, i);
+            if (el == NULL) continue; /* a null element */
+            const char *const t = msgJSONScalarText(el, &vlen);
+            if (t == NULL) continue;
+            if (count < max) {
+                if (vlen >= SIZE_MAX - used) ABORT_FINALIZE(RS_RET_OUT_OF_MEMORY);
+                if (used + vlen < bufLen) {
+                    memcpy(buf + used, t, vlen);
+                    buf[used + vlen] = '\0';
+                }
+                off[count] = used;
+                len[count] = vlen;
+                used += vlen + 1;
+            }
+            ++count;
+        }
+    } else {
+        if (val == NULL) val = msgJSONScalarText(node, &vlen);
+        if (val == NULL) ABORT_FINALIZE(RS_RET_NOT_FOUND); /* an object */
+        if (max > 0) {
+            if (vlen >= SIZE_MAX) ABORT_FINALIZE(RS_RET_OUT_OF_MEMORY);
+            if (vlen < bufLen) {
+                memcpy(buf, val, vlen);
+                buf[vlen] = '\0';
+            }
+            off[0] = 0;
+            len[0] = vlen;
+            used = vlen + 1;
+        }
+        count = 1;
+    }
+    *n = count;
+    *need = used;
+    if (used > bufLen) ABORT_FINALIZE(RS_RET_PROVIDED_BUFFER_TOO_SMALL);
 
 finalize_it:
     RETiRet;
@@ -3789,7 +3892,7 @@ rsRetVal msgGetJSONPropStr(smsg_t *const pMsg,
                            size_t *const valLen) {
     rsRetVal iRet;
     MsgLock(pMsg);
-    iRet = msgGetJSONPropStrLocked(pMsg, name, nameLen, NULL, buf, bufLen, valLen);
+    iRet = msgGetJSONPropStrLocked(pMsg, name, nameLen, NULL, buf, bufLen, valLen, NULL);
     MsgUnlock(pMsg);
     return iRet;
 }
