@@ -40,6 +40,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <assert.h>
 #include <signal.h>
 #include <errno.h>
@@ -575,6 +576,267 @@ static void turbo_result_snapshot_free(void *ptr) {
 }
 
 
+    /* Key bookkeeping for fast_result_to_json().
+     *
+     * json_object_object_add() scans every key of the target object before it
+     * inserts one, with strcmp() or strcasecmp() depending on the process-wide
+     * libfastjson setting, so building a tree with n keys costs O(n^2) string
+     * compares. This table proves that a key is new, so the add can skip the scan
+     * with JSON_C_OBJECT_ADD_KEY_IS_NEW, and keeps the tree identical to the one
+     * plain json_object_object_add() calls produce.
+     *
+     * Each entry is a 64-bit fingerprint of (parent object, folded key, length).
+     * The fold maps ASCII 'A'..'Z' to lower case, maps every byte >= 0x80 and
+     * 'I' and 'i' to one class 0x80, and keeps every other byte. strcasecmp()
+     * follows the C library locale, and some locales map 'I' to a byte >= 0x80;
+     * with this fold, bytes that strcasecmp() or strcmp() treat as equal in any
+     * locale fold to the same value. Two keys libfastjson calls equal therefore
+     * have the same fingerprint, so a miss proves the key is new. A hit may be a
+     * real duplicate or a collision.
+     *
+     * Fingerprints are only recorded under objects this call created empty (the
+     * owned set), since the keys of any other object, such as a value parsed from
+     * a json-typed field, are unknown. Owned-set entries and the parent of an
+     * entry are compared as addresses, never followed. An add after a hit, and
+     * any add once the table is full, uses the plain call, which may replace a
+     * value and free it; such an add first poisons the table, so every later add
+     * of this call takes the plain path too. A hit on an intermediate name whose
+     * value is already an object adds nothing and does not poison. Owned objects
+     * are therefore never freed while the table is live, and an owned address
+     * always names a live object of this tree.
+     *
+     * An intermediate object of a dotted name ("a" in "a.b") is created once and
+     * then found again by every later name under it. Its slot keeps the parent, a
+     * copy of the key and the object, and a later lookup uses the object only
+     * when the table is live and the parent and key bytes are identical, which
+     * libfastjson calls equal under any comparison. Such an object is owned, so
+     * it is live and still stored under that key.
+     *
+     * Inputs that defeat the fingerprints, by design or by chance, fall back to
+     * the plain calls and build the same tree. A repeated name poisons the table
+     * for the rest of the call, so that message costs what the plain calls cost.
+     */
+    #define TURBO_JSON_TAB_MIN 64u
+    #define TURBO_JSON_TAB_MAX 512u /* power of two */
+    #define TURBO_JSON_KEYBUF 2048u /* copies of intermediate keys */
+
+typedef struct turbo_json_tab_s {
+    unsigned mask; /* slots - 1 */
+    unsigned limit; /* entries allowed per set: 3/4 of the slots */
+    unsigned nkeys;
+    unsigned nowned;
+    int poisoned;
+    unsigned keybuf_used;
+    uint64_t keys[TURBO_JSON_TAB_MAX]; /* 0 = empty slot */
+    const struct json_object *owned[TURBO_JSON_TAB_MAX]; /* NULL = empty slot */
+    /* Per key slot, for intermediate objects only; child NULL = none. */
+    struct json_object *child[TURBO_JSON_TAB_MAX];
+    const struct json_object *child_parent[TURBO_JSON_TAB_MAX];
+    uint16_t child_key_off[TURBO_JSON_TAB_MAX];
+    uint16_t child_key_len[TURBO_JSON_TAB_MAX];
+    char keybuf[TURBO_JSON_KEYBUF];
+} turbo_json_tab_t;
+
+    /* The key hashes rely on unsigned wrap-around in their multiplies, which is
+     * well defined; keep the CI sanitizer's unsigned-integer-overflow check out
+     * of them. */
+    #if defined(__clang__)
+        #define TURBO_JSON_WRAPS __attribute__((no_sanitize("unsigned-integer-overflow")))
+    #else
+        #define TURBO_JSON_WRAPS
+    #endif
+
+TURBO_JSON_WRAPS static inline uint64_t turboJsonMix(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+    #define TURBO_JSON_ONES 0x0101010101010101ULL
+    #define TURBO_JSON_HIGH 0x8080808080808080ULL
+
+/* The fold described above, on the eight bytes of w at once. Each sum below adds to the
+ * low seven bits of a byte only, so no carry crosses into the next byte. */
+static inline uint64_t turboJsonFold8(const uint64_t w) {
+    const uint64_t low7 = w & ~TURBO_JSON_HIGH;
+    const uint64_t high = w & TURBO_JSON_HIGH; /* bytes >= 0x80 */
+    /* 0x80 in each byte whose low seven bits are 'A'..'Z'. */
+    const uint64_t upper = ((low7 + (0x80 - 'A') * TURBO_JSON_ONES) & ~(low7 + (0x80 - 'Z' - 1) * TURBO_JSON_ONES)) &
+                           TURBO_JSON_HIGH & ~high;
+    const uint64_t lowered = w | (upper >> 2); /* 0x80 >> 2 is the case bit 0x20 */
+    /* 0x80 in each byte equal to 'i'; 'I' was lowered above. */
+    const uint64_t noti = (lowered ^ ('i' * TURBO_JSON_ONES)) & ~TURBO_JSON_HIGH;
+    const uint64_t isi = ~((noti + 0x7f * TURBO_JSON_ONES) | noti) & TURBO_JSON_HIGH & ~high;
+    const uint64_t cls = high | isi; /* bytes that fold to the 0x80 class */
+    const uint64_t lanes = (cls >> 7) * 0xff; /* 0xff in each such byte */
+    return (lowered & ~lanes) | cls;
+}
+
+/* Hash of the folded key. Keys that fold equal hash equal: the
+ * length and each folded 8-byte word enter in order. */
+TURBO_JSON_WRAPS static uint64_t turboJsonKeyHash(const struct json_object *const parent,
+                                                  const char *const key,
+                                                  const size_t len) {
+    uint64_t h = turboJsonMix((uint64_t)(uintptr_t)parent) ^ (uint64_t)len;
+    size_t off = 0;
+    uint64_t w;
+
+    for (; off + 8 <= len; off += 8) {
+        memcpy(&w, key + off, 8);
+        h = (h ^ turboJsonFold8(w)) * 0x9e3779b97f4a7c15ULL;
+        h ^= h >> 29;
+    }
+    if (off < len) {
+        w = 0; /* zero bytes fold to themselves, and len is already in h */
+        memcpy(&w, key + off, len - off);
+        h = (h ^ turboJsonFold8(w)) * 0x9e3779b97f4a7c15ULL;
+    }
+    h = turboJsonMix(h);
+    return h != 0 ? h : 1;
+}
+
+static void turboJsonTabInit(turbo_json_tab_t *const tab, const int nfields) {
+    unsigned slots = TURBO_JSON_TAB_MIN;
+
+    /* About four slots per field leaves room for the parents of dotted names.
+     * A name with more segments than that fills the table, which poisons it. */
+    while (slots < TURBO_JSON_TAB_MAX && slots < 4u * (unsigned)(nfields > 0 ? nfields : 0) + 8u) slots <<= 1;
+    tab->mask = slots - 1;
+    tab->limit = slots / 4u * 3u;
+    tab->nkeys = 0;
+    tab->nowned = 0;
+    tab->poisoned = 0;
+    tab->keybuf_used = 0;
+    memset(tab->keys, 0, slots * sizeof(tab->keys[0]));
+    memset(tab->owned, 0, slots * sizeof(tab->owned[0]));
+    memset(tab->child, 0, slots * sizeof(tab->child[0]));
+    memset(tab->child_parent, 0, slots * sizeof(tab->child_parent[0]));
+    memset(tab->child_key_off, 0, slots * sizeof(tab->child_key_off[0]));
+    memset(tab->child_key_len, 0, slots * sizeof(tab->child_key_len[0]));
+}
+
+/* 1 if h may already be present, 0 if it was absent and is now recorded.
+ * *slot is the slot holding h, or TURBO_JSON_TAB_MAX when the table is full,
+ * which counts as present so the caller falls back. */
+static int turboJsonKeySeen(turbo_json_tab_t *const tab, const uint64_t h, unsigned *const slot) {
+    unsigned i = (unsigned)h & tab->mask;
+
+    while (tab->keys[i] != 0) {
+        if (tab->keys[i] == h) {
+            *slot = i;
+            return 1;
+        }
+        i = (i + 1) & tab->mask;
+    }
+    if (tab->nkeys >= tab->limit) {
+        *slot = TURBO_JSON_TAB_MAX;
+        return 1;
+    }
+    tab->keys[i] = h;
+    ++tab->nkeys;
+    *slot = i;
+    return 0;
+}
+
+static void turboJsonOwn(turbo_json_tab_t *const tab, const struct json_object *const jso) {
+    unsigned i = (unsigned)turboJsonMix((uint64_t)(uintptr_t)jso) & tab->mask;
+
+    if (tab->nowned >= tab->limit) return; /* not owned: its keys take the plain path */
+    while (tab->owned[i] != NULL) {
+        if (tab->owned[i] == jso) return;
+        i = (i + 1) & tab->mask;
+    }
+    tab->owned[i] = jso;
+    ++tab->nowned;
+}
+
+static int turboJsonIsOwned(const turbo_json_tab_t *const tab, const struct json_object *const jso) {
+    unsigned i = (unsigned)turboJsonMix((uint64_t)(uintptr_t)jso) & tab->mask;
+
+    while (tab->owned[i] != NULL) {
+        if (tab->owned[i] == jso) return 1;
+        i = (i + 1) & tab->mask;
+    }
+    return 0;
+}
+
+/* Add key=val to parent. tracked says parent is owned and the table is live. */
+static void turboJsonAdd(turbo_json_tab_t *const tab,
+                         struct json_object *const parent,
+                         const int tracked,
+                         const char *const key,
+                         struct json_object *const val) {
+    if (tracked && !tab->poisoned) {
+        unsigned slot;
+        if (!turboJsonKeySeen(tab, turboJsonKeyHash(parent, key, strlen(key)), &slot)) {
+            json_object_object_add_ex(parent, key, val, JSON_C_OBJECT_ADD_KEY_IS_NEW);
+            return;
+        }
+        tab->poisoned = 1;
+    }
+    json_object_object_add(parent, key, val);
+}
+
+/* Return the object child "key" of parent, creating it (and replacing a
+ * non-object value) as json_object_object_add() would. *tracked is updated
+ * for the returned child. NULL on allocation failure. */
+static struct json_object *turboJsonChild(turbo_json_tab_t *const tab,
+                                          struct json_object *const parent,
+                                          int *const tracked,
+                                          const char *const key) {
+    struct json_object *child = NULL;
+
+    if (*tracked && !tab->poisoned) {
+        const size_t len = strlen(key);
+        unsigned slot;
+        if (!turboJsonKeySeen(tab, turboJsonKeyHash(parent, key, len), &slot)) {
+            const int nkeys = json_object_object_length(parent);
+            child = json_object_new_object();
+            if (child == NULL) return NULL;
+            json_object_object_add_ex(parent, key, child, JSON_C_OBJECT_ADD_KEY_IS_NEW);
+            if (json_object_object_length(parent) != nkeys + 1) {
+                /* libfastjson could not allocate the slot: child is not in the tree. */
+                json_object_put(child);
+                tab->poisoned = 1;
+                return NULL;
+            }
+            turboJsonOwn(tab, child);
+            *tracked = turboJsonIsOwned(tab, child);
+            if (*tracked && len <= TURBO_JSON_KEYBUF - tab->keybuf_used) {
+                memcpy(tab->keybuf + tab->keybuf_used, key, len);
+                tab->child[slot] = child;
+                tab->child_parent[slot] = parent;
+                tab->child_key_off[slot] = (uint16_t)tab->keybuf_used;
+                tab->child_key_len[slot] = (uint16_t)len;
+                tab->keybuf_used += (unsigned)len;
+            }
+            return child;
+        }
+        if (slot < TURBO_JSON_TAB_MAX && tab->child[slot] != NULL && tab->child_parent[slot] == parent &&
+            tab->child_key_len[slot] == len && memcmp(tab->keybuf + tab->child_key_off[slot], key, len) == 0) {
+            *tracked = 1;
+            return tab->child[slot];
+        }
+        if (json_object_object_get_ex(parent, key, &child) && json_object_is_type(child, json_type_object)) {
+            *tracked = turboJsonIsOwned(tab, child);
+            return child;
+        }
+        /* The add below replaces a value or inserts after a collision. */
+        tab->poisoned = 1;
+    } else if (json_object_object_get_ex(parent, key, &child) && json_object_is_type(child, json_type_object)) {
+        *tracked = 0;
+        return child;
+    }
+    child = json_object_new_object();
+    if (child == NULL) return NULL;
+    json_object_object_add(parent, key, child);
+    *tracked = 0;
+    return child;
+}
+
 /**
  * Convert ln_fast_result_t to json_object directly from typed fields.
  * This avoids the JSON-string serialize + parse roundtrip, which is the
@@ -589,11 +851,14 @@ static struct json_object *fast_result_to_json(const ln_fast_result_t *result) {
     int i;
     int ntags;
     char namebuf[MMNORM_MAX_FIELDNAME];
+    turbo_json_tab_t tab;
 
     root = json_object_new_object();
     if (root == NULL) return NULL;
 
     nfields = ln_fast_result_field_count(result);
+    turboJsonTabInit(&tab, nfields);
+    turboJsonOwn(&tab, root);
     for (i = 0; i < nfields; i++) {
         /* Read the field through the public opaque accessor instead of
          * reaching into the result struct, so mmnormalize depends only on
@@ -695,29 +960,30 @@ static struct json_object *fast_result_to_json(const ln_fast_result_t *result) {
         char *tok = (memchr(fname, '.', fname_len) != NULL) ? strtok_r(name_ptr, ".", &saveptr) : NULL;
         if (tok != NULL) {
             struct json_object *parent = root;
+            int tracked = 1;
             char *next = strtok_r(NULL, ".", &saveptr);
 
-            while (next != NULL) {
-                struct json_object *child = NULL;
-                if (!json_object_object_get_ex(parent, tok, &child) || !json_object_is_type(child, json_type_object)) {
-                    child = json_object_new_object();
-                    json_object_object_add(parent, tok, child);
-                }
-                parent = child;
+            while (next != NULL && parent != NULL) {
+                parent = turboJsonChild(&tab, parent, &tracked, tok);
                 tok = next;
                 next = strtok_r(NULL, ".", &saveptr);
             }
-            json_object_object_add(parent, tok, jval);
+            if (parent != NULL) {
+                turboJsonAdd(&tab, parent, tracked, tok, jval);
+            } else {
+                /* Out of memory for an intermediate object: drop the field. */
+                json_object_put(jval);
+            }
         } else {
             /* Flat name, or a degenerate all-dot name (".", "..") produced by a
              * discard match such as %.:json%: strtok_r() returns NULL there and
              * json_object_object_add(key=NULL) does strdup(NULL) -> SIGSEGV.
              * Add under the literal (possibly empty) name instead. */
-            json_object_object_add(root, name_ptr, jval);
+            turboJsonAdd(&tab, root, 1, name_ptr, jval);
         }
 
-        /* json_object_object_add copies the key internally, so
-         * heap_name is safe to release on every iteration. */
+        /* Both add calls copy the key, so heap_name is safe to release on
+         * every iteration. */
         free(heap_name);
     }
 
@@ -729,7 +995,7 @@ static struct json_object *fast_result_to_json(const ln_fast_result_t *result) {
             const char *tag = ln_fast_result_get_tag(result, i);
             if (tag) json_object_array_add(tags, json_object_new_string(tag));
         }
-        json_object_object_add(root, "tags", tags);
+        turboJsonAdd(&tab, root, 1, "tags", tags);
     }
 
     return root;
