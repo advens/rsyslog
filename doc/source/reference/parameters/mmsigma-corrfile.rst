@@ -42,8 +42,10 @@ correlation whose window, base rules, condition, group-by fields and
 value field are unchanged keeps its open groups across the reload, so
 a window that spans a rule deploy still fires, and a group that already
 fired does not fire again. Changing only its threshold, title or level
-keeps the groups too. Any other change starts that correlation from
-empty.
+keeps the groups too. Base rules are compared by their names in
+``base_rule_names``, so a deploy that adds or removes other rules, and
+renumbers them, does not reset the correlation. Any other change starts
+that correlation from empty.
 
 Required when :ref:`param-mmsigma-mode` is ``contribution`` or
 :ref:`param-mmsigma-contribinput` is set.
