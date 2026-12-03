@@ -806,8 +806,9 @@ static rsRetVal reload_corr_locked(instanceData* pData, const struct stat* sb) {
     oldArt = pData->corrArtifact;
     /* No worker holds the old engine under the write lock: move the groups
      * of every correlation that did not change, so their windows and fire
-     * suppression survive the reload. */
-    if (oldEng != NULL) kept = corr_engine_adopt(newEng, oldEng);
+     * suppression survive the reload. Base rules match by name, since a rule
+     * set that gained or lost a rule numbers the others differently. */
+    if (oldEng != NULL) kept = corr_artifact_adopt(newEng, newArt, oldEng, oldArt);
     /* Fold the retiring engine's final boundary tally into the persistent base
      * (its internal counters die with it), and add this load's loader tally,
      * before swapping, so the published impstats totals span all generations. */

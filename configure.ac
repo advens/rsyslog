@@ -1987,8 +1987,8 @@ if test "x$enable_mmsigma" = "xyes"; then
         if test "x$ap_cv_atomic_builtins" != "xyes"; then
                 AC_MSG_ERROR([mmsigma requires compiler atomic builtins (not found, or turned off by --disable-atomic-operations)])
         fi
-        PKG_CHECK_MODULES([LIBSIGMA], [sigma >= 4.4.0], [],
-                [AC_MSG_ERROR([mmsigma requires libsigma 4.4.0 or later (pkg-config sigma)])])
+        PKG_CHECK_MODULES([LIBSIGMA], [sigma >= 4.5.0], [],
+                [AC_MSG_ERROR([mmsigma requires libsigma 4.5.0 or later (pkg-config sigma)])])
         PKG_CHECK_MODULES([LIBENRICH], [enrich], [],
                 [AC_MSG_ERROR([mmsigma requires libenrich (pkg-config enrich); install libenrich])])
 fi
