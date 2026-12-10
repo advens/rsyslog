@@ -79,6 +79,92 @@ int main(void) {
     xf_eq(ECS_XF_URL_PATH, "/a/b?x=1", "/a/b", "URL_PATH truncates at query");
     xf_eq(ECS_XF_URL_PATH, "/a/b#f", "/a/b", "URL_PATH truncates at fragment");
 
+    printf("absolute URLs\n");
+    {
+        /* Each row: url.original, then scheme, domain, port, path, query.
+         * NULL: the transform derives nothing. */
+        static const char* const cases[][6] = {
+            {"http://evil.example:8080/a/b?x=1", "http", "evil.example", "8080", "/a/b", "x=1"},
+            {"https://evil.example/a/b", "https", "evil.example", NULL, "/a/b", NULL},
+            {"HTTP://Evil.Example", "HTTP", "Evil.Example", NULL, "/", NULL},
+            {"http://evil.example?q=1#f", "http", "evil.example", NULL, "/", "q=1"},
+            {"http://evil.example:/a", "http", "evil.example", NULL, "/a", NULL},
+            {"http://[2001:db8::1]:8443/p?a#b", "http", "[2001:db8::1]", "8443", "/p", "a"},
+            {"http://[2001:db8::1]/", "http", "[2001:db8::1]", NULL, "/", NULL},
+            {"ftp://user:secret@files.example/x", "ftp", "files.example", NULL, "/x", NULL},
+            {"http://a@b@host.example/", "http", "host.example", NULL, "/", NULL},
+            {"http://evil.example/a?", "http", "evil.example", NULL, "/a", NULL},
+            /* Malformed authority: nothing is derived, url.path included. */
+            {"http:///a", NULL, NULL, NULL, NULL, NULL},
+            {"http://evil.example:80x/a", NULL, NULL, NULL, NULL, NULL},
+            {"http://evil.example:123456/a", NULL, NULL, NULL, NULL, NULL},
+            {"http://evil.example:65536/a", NULL, NULL, NULL, NULL, NULL},
+            {"http://[2001:db8::1/a", NULL, NULL, NULL, NULL, NULL},
+            {"http://[]/a", NULL, NULL, NULL, NULL, NULL},
+            {"http://ev il.example/a", NULL, NULL, NULL, NULL, NULL},
+            {"http://user@/a?q", NULL, NULL, NULL, NULL, NULL},
+            /* Path-only and non-URL values keep the path rule. */
+            {"/a/b?x=1&y=2#f", NULL, NULL, NULL, "/a/b", "x=1&y=2"},
+            {"/redirect?u=http://evil.example/", NULL, NULL, NULL, "/redirect", "u=http://evil.example/"},
+            {"evil.example/a", NULL, NULL, NULL, "evil.example/a", NULL},
+            {"1http://evil.example/", NULL, NULL, NULL, "1http://evil.example/", NULL},
+            {"mailto:a@b.example", NULL, NULL, NULL, "mailto:a@b.example", NULL},
+        };
+        static const int xfs[5] = {ECS_XF_URL_SCHEME, ECS_XF_URL_DOMAIN, ECS_XF_URL_PORT, ECS_XF_URL_PATH,
+                                   ECS_XF_URL_QUERY};
+        static const char* const names[5] = {"scheme", "domain", "port", "path", "query"};
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            for (size_t k = 0; k < 5; k++) {
+                const char* want = cases[i][k + 1];
+                char what[160];
+                snprintf(what, sizeof what, "%s of '%s'", names[k], cases[i][0]);
+                if (want != NULL) {
+                    xf_eq(xfs[k], cases[i][0], want, what);
+                } else {
+                    const char* out = NULL;
+                    size_t olen = 0;
+                    char buf[ECS_DERIVE_BUFSZ];
+                    if (ecs_derive_apply(xfs[k], cases[i][0], strlen(cases[i][0]), &out, &olen, buf, sizeof buf)) {
+                        printf("  FAIL %s: derived '%.*s', want nothing\n", what, (int)olen, out);
+                        failures++;
+                    }
+                }
+            }
+        }
+
+        /* A host past 253 bytes is malformed; 253 is accepted. */
+        char url[300];
+        memcpy(url, "http://", 7);
+        memset(url + 7, 'a', 253);
+        memcpy(url + 7 + 253, "/x", 3);
+        {
+            const char* out = NULL;
+            size_t olen = 0;
+            char buf[ECS_DERIVE_BUFSZ];
+            check(
+                ecs_derive_apply(ECS_XF_URL_DOMAIN, url, strlen(url), &out, &olen, buf, sizeof buf) == 1 && olen == 253,
+                "a 253-byte host is accepted");
+            memset(url + 7, 'a', 254);
+            memcpy(url + 7 + 254, "/x", 3);
+            check(ecs_derive_apply(ECS_XF_URL_DOMAIN, url, strlen(url), &out, &olen, buf, sizeof buf) == 0,
+                  "a 254-byte host is refused");
+        }
+
+        /* No derived URL part ever carries the user information. */
+        {
+            const char* u = "https://admin:hunter2@host.example:8443/p?q";
+            for (size_t k = 0; k < 5; k++) {
+                const char* out = NULL;
+                size_t olen = 0;
+                char buf[ECS_DERIVE_BUFSZ];
+                if (ecs_derive_apply(xfs[k], u, strlen(u), &out, &olen, buf, sizeof buf)) {
+                    for (size_t j = 0; j + 7 <= olen; j++) check(memcmp(out + j, "hunter2", 7) != 0, "no password");
+                    for (size_t j = 0; j + 5 <= olen; j++) check(memcmp(out + j, "admin", 5) != 0, "no user name");
+                }
+            }
+        }
+    }
+
     /* The vendor-verb normalization that makes one firewall rule cover every
      * firewall instead of only pf. */
     xf_eq(ECS_XF_FW_DISPOSITION, "pass", "allowed", "pf pass -> allowed");
