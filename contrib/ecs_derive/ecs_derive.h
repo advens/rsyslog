@@ -67,7 +67,12 @@ typedef enum {
     ECS_XF_URL_LENGTH, /* total URL length in bytes                          */
     ECS_XF_URL_PCT_COUNT, /* count of '%' (percent-encoding / obfuscation)      */
     ECS_XF_URL_SPECIAL_COUNT, /* count of injection metacharacters '"<>;()|` + NUL  */
-    ECS_XF_URL_TRAVERSAL_COUNT /* count of "../" and "..\\" path-traversal runs     */
+    ECS_XF_URL_TRAVERSAL_COUNT, /* count of "../" and "..\\" path-traversal runs     */
+    /* --- SLICE parts of an absolute URL (scheme://authority/path?query) -------- */
+    ECS_XF_URL_SCHEME, /* scheme, without "://"                                 */
+    ECS_XF_URL_DOMAIN, /* host; an IPv6 literal keeps its brackets              */
+    ECS_XF_URL_PORT, /* port digits, only when the URL states one            */
+    ECS_XF_URL_QUERY /* text between '?' and '#', without the '?'            */
 } ecs_derive_transform_t;
 
 /* c * log2(c) for c = 0..255, so the entropy loop needs no log2 per
@@ -296,23 +301,170 @@ static inline int ecs__dns_registered_label(const char *s, size_t n, size_t *off
     return 1;
 }
 
+/* The parts of an absolute URL, as offsets into the value. An absolute URL
+ * starts with an RFC 3986 scheme and "://". The authority runs to the first
+ * '/', '?' or '#'. User information, up to the last '@' in the authority, is
+ * skipped and never returned. The host is a bracketed IPv6 literal or a name
+ * of 1 to 253 bytes without spaces, controls or brackets; a port is 1 to 5
+ * digits up to 65535, and an empty port is no port. */
+#define ECS_URL_SCHEME_MAX 32
+#define ECS_URL_HOST_MAX 253
+#define ECS_URL_IPV6_MAX 64
+
+typedef struct {
+    size_t scheme_len;
+    size_t host_off, host_len;
+    size_t port_off, port_len; /* port_len 0: no port stated */
+    size_t path_off; /* first byte after the authority */
+} ecs_url_parts_t;
+
+/* Byte classes for the URL parse: one load per byte instead of a chain of
+ * comparisons. */
+#define ECS_URLC_SCHEME 1u /* letter, digit, '+', '-', '.' */
+#define ECS_URLC_AEND 2u /* '/', '?', '#': the authority ends */
+#define ECS_URLC_HOSTBAD 4u /* control, space, DEL, '[', ']', '\\' */
+#define ECS_URLC_IPV6 8u /* letter, digit, ':', '.', '%' */
+/* clang-format off */
+static const unsigned char ecs__urlc[256] = {
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 0, 0, 2, 0, 8, 0, 0, 0, 0, 0, 1, 0, 1, 9, 2,
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 8, 0, 0, 0, 0, 2,
+    0, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 4, 4, 4, 0, 0,
+    0, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 0, 0, 0, 0, 4,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+/* clang-format on */
+
+/* 1: (s,n) starts with "scheme://". Says nothing about the authority. */
+static inline int ecs__url_has_scheme(const char *s, size_t n, size_t *scheme_len) {
+    size_t i, lim;
+    if (n == 0 || !((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z'))) return 0;
+    lim = n < ECS_URL_SCHEME_MAX + 1 ? n : ECS_URL_SCHEME_MAX + 1;
+    for (i = 1; i < lim && (ecs__urlc[(unsigned char)s[i]] & ECS_URLC_SCHEME); i++);
+    if (i >= lim || i + 3 > n || s[i] != ':' || s[i + 1] != '/' || s[i + 2] != '/') return 0;
+    *scheme_len = i;
+    return 1;
+}
+
+/* 1 and *p filled: an absolute URL with a well-formed authority.
+ * 0: not an absolute URL, or its authority is malformed. */
+static inline int ecs__url_parts(const char *s, size_t n, ecs_url_parts_t *p) {
+    size_t a, end, h, i;
+    if (!ecs__url_has_scheme(s, n, &p->scheme_len)) return 0;
+    a = p->scheme_len + 3;
+    /* One scan finds the end of the authority and the last '@' in it. */
+    h = a;
+    for (end = a; end < n; end++) {
+        unsigned char c = (unsigned char)s[end];
+        if (ecs__urlc[c] & ECS_URLC_AEND) break;
+        if (c == '@') h = end + 1;
+    }
+    p->port_off = p->port_len = 0;
+    p->path_off = end;
+    if (h < end && s[h] == '[') {
+        for (i = h + 1; i < end && s[i] != ']'; i++)
+            if (!(ecs__urlc[(unsigned char)s[i]] & ECS_URLC_IPV6)) return 0;
+        if (i >= end || i == h + 1 || i + 1 - h > ECS_URL_IPV6_MAX) return 0;
+        p->host_off = h;
+        p->host_len = i + 1 - h;
+        i++;
+    } else {
+        for (i = h; i < end && s[i] != ':'; i++)
+            if (ecs__urlc[(unsigned char)s[i]] & ECS_URLC_HOSTBAD) return 0;
+        if (i == h || i - h > ECS_URL_HOST_MAX) return 0;
+        p->host_off = h;
+        p->host_len = i - h;
+    }
+    if (i < end) {
+        unsigned long port = 0;
+        if (s[i] != ':') return 0;
+        i++;
+        if (end - i > 5) return 0;
+        p->port_off = i;
+        for (; i < end; i++) {
+            if (s[i] < '0' || s[i] > '9') return 0;
+            port = port * 10 + (unsigned long)(s[i] - '0');
+        }
+        if (port > 65535) return 0;
+        p->port_len = end - p->port_off;
+    }
+    return 1;
+}
+
 /* Apply one transform to a borrowed source value (val,vlen). SLICE transforms
- * set (*out,*out_len) to a borrowed slice of `val`; COMPUTED transforms format
- * an integer into `buf` (>= ECS_DERIVE_BUFSZ) and point *out there. Returns 1 on
- * success, 0 for an unknown transform id. */
+ * set (*out,*out_len) to a borrowed slice of `val`, or of a static string;
+ * COMPUTED transforms format an integer into `buf` (>= ECS_DERIVE_BUFSZ) and
+ * point *out there. Returns 1 on success, 0 for an unknown transform id or
+ * when the value holds nothing to derive. */
 static inline __attribute__((always_inline)) int ecs_derive_apply(
     int xf, const char *val, size_t vlen, const char **out, size_t *out_len, char *buf, size_t bufcap) {
     switch (xf) {
         case ECS_XF_URL_PATH: {
-            size_t n = vlen;
-            for (size_t i = 0; i < vlen; i++) {
+            /* A path-only value is its own path. An absolute URL's path starts
+             * after the authority, and is "/" when the URL has none. */
+            size_t start = 0, n = vlen, sl;
+            ecs_url_parts_t up;
+            if (ecs__url_has_scheme(val, vlen, &sl)) {
+                if (!ecs__url_parts(val, vlen, &up)) return 0;
+                start = up.path_off;
+            }
+            for (size_t i = start; i < vlen; i++) {
                 if (val[i] == '?' || val[i] == '#') {
                     n = i;
                     break;
                 }
             }
-            *out = val;
-            *out_len = n;
+            if (start > 0 && n == start) {
+                *out = "/";
+                *out_len = 1;
+                return 1;
+            }
+            *out = val + start;
+            *out_len = n - start;
+            return 1;
+        }
+        case ECS_XF_URL_SCHEME:
+        case ECS_XF_URL_DOMAIN:
+        case ECS_XF_URL_PORT: {
+            ecs_url_parts_t up;
+            if (!ecs__url_parts(val, vlen, &up)) return 0;
+            if (xf == ECS_XF_URL_SCHEME) {
+                *out = val;
+                *out_len = up.scheme_len;
+            } else if (xf == ECS_XF_URL_DOMAIN) {
+                *out = val + up.host_off;
+                *out_len = up.host_len;
+            } else {
+                if (up.port_len == 0) return 0;
+                *out = val + up.port_off;
+                *out_len = up.port_len;
+            }
+            return 1;
+        }
+        case ECS_XF_URL_QUERY: {
+            /* The first '?' starts the query in a path-only value and in an
+             * absolute URL alike: the scheme and the authority hold none. A
+             * malformed absolute URL derives nothing. */
+            size_t q, e, sl;
+            ecs_url_parts_t up;
+            if (ecs__url_has_scheme(val, vlen, &sl) && !ecs__url_parts(val, vlen, &up)) return 0;
+            for (q = 0; q < vlen && val[q] != '?' && val[q] != '#'; q++);
+            if (q >= vlen || val[q] != '?') return 0;
+            q++;
+            for (e = q; e < vlen && val[e] != '#'; e++);
+            if (e == q) return 0;
+            *out = val + q;
+            *out_len = e - q;
             return 1;
         }
         case ECS_XF_IDENTITY:

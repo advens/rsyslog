@@ -31,11 +31,19 @@
 
 /* --- source: url.original (nginx / proxy request URI) --------------------- */
 
-/* url.path <- url.original.  an nginx rulebase captures nginx $uri into
- * url.original; $uri is path-only, so for nginx this is the whole string. The
- * URL_PATH transform truncates at '?'/'#', so it is ALSO correct the day a
- * full-URL source emits scheme://host/path?query into url.original. */
+/* url.path <- url.original, cut at '?' or '#'. A path-only value (nginx $uri)
+ * is its own path. An absolute URL's path starts after the authority and is
+ * "/" when the URL has none. */
 ECS_DERIVE("url.path", "url.original", ECS_XF_URL_PATH)
+
+/* The parts of an absolute url.original (a proxy, or a web server logging the
+ * request line of a forward request): scheme, host and stated port. The query
+ * comes from any url.original. A malformed absolute URL derives none of them,
+ * and no row copies the user information a URL may carry. */
+ECS_DERIVE("url.scheme", "url.original", ECS_XF_URL_SCHEME)
+ECS_DERIVE("url.domain", "url.original", ECS_XF_URL_DOMAIN)
+ECS_DERIVE("url.port", "url.original", ECS_XF_URL_PORT)
+ECS_DERIVE("url.query", "url.original", ECS_XF_URL_QUERY)
 
 /* HTTP structural anomaly features, derived from url.original (webserver/proxy
  * rulebases emit the request URI there). Each is a COMPUTED integer a Sigma rule
