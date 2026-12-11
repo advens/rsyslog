@@ -2205,6 +2205,7 @@ TESTS_MMNORMALIZE_TURBO = \
 	mmnormalize-turbo-message-lifecycle.sh \
 	mmnormalize-turbo-json-discard.sh \
 	mmnormalize-turbo-json-nested.sh \
+	mmnormalize-turbo-json-scalars.sh \
 	mmnormalize-turbo-hup-tsan.sh \
 	mmnormalize-turbo-msgdup-share.sh \
 	mmnormalize-turbo-shared-getter-tsan.sh \

@@ -895,11 +895,19 @@ static struct json_object *fast_result_to_json(const ln_fast_result_t *result) {
                     struct json_tokener *jtok = json_tokener_new();
                     if (jtok != NULL) {
                         jval = json_tokener_parse_ex(jtok, sval, (int)slen);
+                        /* A bare number, true, false or null has no closing
+                         * delimiter, so the tokener waits for more input.
+                         * Feeding the terminating NUL ends the value. A JSON
+                         * null then comes back as NULL with success. */
+                        if (jval == NULL && fjson_tokener_get_error(jtok) == fjson_tokener_continue) {
+                            jval = json_tokener_parse_ex(jtok, "", 1);
+                            if (jval == NULL && fjson_tokener_get_error(jtok) == fjson_tokener_success) is_null = 1;
+                        }
                         json_tokener_free(jtok);
                     }
                     /* Fall back to the raw string if it is not valid JSON after
                      * all, so the field is never silently dropped. */
-                    if (jval == NULL) jval = json_object_new_string_len(sval, (int)slen);
+                    if (jval == NULL && !is_null) jval = json_object_new_string_len(sval, (int)slen);
                 } else {
                     jval = json_object_new_string_len(sval, (int)slen);
                 }
