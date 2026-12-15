@@ -564,8 +564,10 @@ BEGINcreateInstance
     pthread_mutex_init(&pData->reloadMutex, NULL);
     pData->skipPrivate = 1; /* Skip private IPs by default */
     pData->overlayPath = NULL;
+#ifdef HAVE_MMENRICH_GEOIP
     pData->geoipDbMtime = 0;
     pData->geoipAsnDbMtime = 0;
+#endif
     pData->shellcodeSkipTypes = NULL;
     pData->shellcodeSkipTypesLen = NULL;
     pData->nShellcodeSkipTypes = 0;
