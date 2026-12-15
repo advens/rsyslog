@@ -886,10 +886,16 @@ static uint64_t mmsigma_seen_mask(const corr_rule_t* r, const uint32_t* rids, si
     return mask;
 }
 
+/* Folded group values that fit here stay on the stack. */
+#define MMSIGMA_KEY_STACK 512
+
 static void mmsigma_emit_contribs(
     instanceData* pData, corr_engine_t* eng, void* fc, const uint32_t* rids, size_t n_rids, double ts, smsg_t* pMsg) {
     struct json_object* jarr;
     size_t nr, i;
+    char kstack[MMSIGMA_KEY_STACK];
+    char* kheap = NULL;
+    size_t kheap_cap = 0;
     if (pData->peerCount <= 1 || eng == NULL) return;
     jarr = json_object_new_array();
     if (!jarr) return;
@@ -899,7 +905,8 @@ static void mmsigma_emit_contribs(
         int kind;
         const char* const* gfields;
         const char* gvals[CORR_MAX_GROUP_FIELDS];
-        size_t g;
+        const char* kvals[CORR_MAX_GROUP_FIELDS];
+        size_t g, need;
         corr_contrib_t c;
         struct json_object* jo;
         if (!r || corr_rule_hits(r, rids, n_rids) == 0) continue;
@@ -911,12 +918,27 @@ static void mmsigma_emit_contribs(
             if (gvals[g] == NULL) break;
         }
         if (g < r->n_group_by) continue;
-        if (corr_owner_index(r->id, gvals, r->n_group_by, (size_t)pData->peerCount) == (size_t)pData->peerIndex)
+        /* Route on the key the engine builds: a rule that folds a field
+         * sends every spelling of it to one owner. */
+        need = corr_rule_group_key(r, gvals, kvals, kstack, sizeof(kstack));
+        if (need > sizeof(kstack)) {
+            if (need > kheap_cap) {
+                char* nb = realloc(kheap, need);
+                if (nb == NULL) {
+                    STATSCOUNTER_INC(ctrCorrContribEmitFailed, mutCtrCorrContribEmitFailed);
+                    continue;
+                }
+                kheap = nb;
+                kheap_cap = need;
+            }
+            (void)corr_rule_group_key(r, gvals, kvals, kheap, kheap_cap);
+        }
+        if (corr_owner_index(r->id, kvals, r->n_group_by, (size_t)pData->peerCount) == (size_t)pData->peerIndex)
             continue;
         memset(&c, 0, sizeof(c));
         c.kind = (corr_contrib_kind_t)kind;
         c.corr_id = r->id;
-        c.group_vals = gvals;
+        c.group_vals = kvals;
         c.n_group = r->n_group_by;
         c.ts = ts;
         if (kind == (int)CORR_CONTRIB_COUNT) c.count = 1;
@@ -939,6 +961,7 @@ static void mmsigma_emit_contribs(
             STATSCOUNTER_INC(ctrCorrContribEmitFailed, mutCtrCorrContribEmitFailed);
         }
     }
+    free(kheap);
     if (json_object_array_length(jarr) > 0) {
         if (msgAddJSON(pMsg, (uchar*)"!sigma_contribution", jarr, 0, 0) != RS_RET_OK) json_object_put(jarr);
     } else {

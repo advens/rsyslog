@@ -280,7 +280,10 @@ When the events of one correlation group reach several collectors, each
 collector sees only part of them. With :ref:`param-mmsigma-peercount`
 greater than 1, the collectors form a ring. Every group has one owner,
 chosen from the correlation and its group values, so every collector
-agrees on it without talking to the others.
+agrees on it without talking to the others. A group-by field that the
+correlation keys without regard to case (``group_by_fold``) is lowercased
+before the owner is chosen, and the partial carries the lowercased value,
+so ``JDOE`` and ``jdoe`` reach the same owner.
 
 On each collector, mmsigma applies the events of the groups this
 collector owns. For a group owned by another collector it writes a
