@@ -1894,8 +1894,8 @@ if test "x$enable_mmenrich" = "xyes"; then
     if test "x$ap_cv_atomic_builtins" != "xyes"; then
             AC_MSG_ERROR([mmenrich requires compiler atomic builtins (not found, or turned off by --disable-atomic-operations)])
     fi
-    PKG_CHECK_MODULES([LIBENRICH], [enrich], [],
-            [AC_MSG_ERROR([mmenrich requires libenrich (pkg-config enrich); install libenrich])])
+    PKG_CHECK_MODULES([LIBENRICH], [enrich >= 2.0.0], [],
+            [AC_MSG_ERROR([mmenrich requires libenrich 2.0.0 or later (pkg-config enrich); install libenrich])])
 
     # SIMD capability detection (informational, not required)
     AC_MSG_CHECKING([for SIMD support in mmenrich])

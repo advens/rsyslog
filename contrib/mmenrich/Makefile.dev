@@ -39,7 +39,7 @@ JSON_INC ?= /usr/include
 JSON_LIB ?= -ljson-c
 endif
 
-.PHONY: module-check fuzz test-cache test-derive test-ua test-tld test-party test-payload helpers san clean
+.PHONY: module-check fuzz test-cache test-cti test-derive test-ua test-tld test-party test-payload helpers san clean
 
 ENRICH_SRC ?= $(error set ENRICH_SRC to a libenrich src/ directory)
 
@@ -126,6 +126,29 @@ test-party:
 	  -I. -I$(ENRICH_SRC) -I$(JSON_INC)/json-c test_party_threat.c $(JSON_LIB) -o test_party_threat_san
 	./test_party_threat_san
 
+# Field types, mapping type words and the host + path URL, then the same
+# lookups mmenrich makes against a .thrt the libenrich CLI builds from
+# cti_field.csv. Links the libenrich library sources from ENRICH_SRC.
+ENRICH_BIN ?= $(ENRICH_SRC)/../build/enrich
+CTI_SRCS = test_cti_field.c $(ENRICH_SRC)/enrich_lib.c $(ENRICH_SRC)/enrich_version.c
+# The libenrich sources build the way libenrich does: the POSIX feature
+# macro on Linux and FreeBSD, the default namespace on Darwin.
+ifeq ($(UNAME_S),Darwin)
+CTI_CSTD = -std=c11
+else
+CTI_CSTD = -std=c11 -D_POSIX_C_SOURCE=200809L
+endif
+test-cti:
+	rm -rf cti_build && mkdir cti_build
+	printf '{"output": "cti_build/cti.thrt", "feeds": [{"name": "testfeed", "type": "csv", "layer": "cti", "path": "cti_field.csv"}]}\n' >cti_build/enrich.json
+	$(ENRICH_BIN) -c cti_build/enrich.json build >/dev/null
+	$(CC) $(CTI_CSTD) -Wall -Wextra -Werror -O2 -march=native -pthread -I. -I$(ENRICH_SRC) \
+	  $(CTI_SRCS) -o test_cti_field
+	./test_cti_field cti_build/cti.thrt
+	$(CC) $(CTI_CSTD) -Wall -Wextra -O1 -g -march=native -pthread \
+	  -fsanitize=address,undefined -I. -I$(ENRICH_SRC) $(CTI_SRCS) -o test_cti_field_san
+	./test_cti_field_san cti_build/cti.thrt
+
 # Payload classification, also usable by other modules. Header-only, libc only.
 test-payload:
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -I. test_thrt_payload.c -o test_thrt_payload
@@ -142,13 +165,14 @@ test-prev-live:
 	  -I. -I$(ENRICH_SRC) test_prev_live.c prev_live.c -o test_prev_live_san
 	./test_prev_live_san conformance.prev
 
-san: test-derive test-cache test-ua test-tld test-party test-payload test-prev-live fuzz
+san: test-derive test-cache test-ua test-tld test-party test-cti test-payload test-prev-live fuzz
 
 clean:
 	rm -f *.o fuzz_miner fuzz_miner_san test_file_cache test_file_cache_san \
 	  test_ecs_derive test_ecs_derive_san \
 	  test_thrt_ua test_thrt_ua_san test_thrt_tld test_thrt_tld_san \
 	  test_party_threat test_party_threat_san \
+	  test_cti_field test_cti_field_san \
 	  test_thrt_payload test_thrt_payload_san \
 	  ua_lookup tld_lookup
-	rm -rf *.dSYM
+	rm -rf *.dSYM cti_build
