@@ -228,9 +228,13 @@ static const ecs_derive_entry_t ecs_derive_table[] = {
  * than a DNS name holds, and the caller then measures the value as written. */
 #define ECS_DNS_NAME_MAX 255
 #define ECS_DNS_LABEL_MAX 63
-static inline size_t ecs__dns_wire_decode(const char *s, size_t n, char *dst, size_t cap) {
+
+/* Helpers are either forced inline (small, or called from one place in the
+ * transform switch) or plain static (rarely reached). None is a plain
+ * inline: rsyslog builds with gcc -Winline -Werror, and gcc may refuse to
+ * inline a large helper. */
+static __attribute__((unused)) size_t ecs__dns_wire_decode_labels(const char *s, size_t n, char *dst, size_t cap) {
     size_t i = 0, o = 0;
-    if (n < 3 || s[0] != '(') return 0;
     while (i < n) {
         size_t len = 0, digits = 0;
         if (s[i] != '(') return 0;
@@ -256,12 +260,21 @@ static inline size_t ecs__dns_wire_decode(const char *s, size_t n, char *dst, si
     return o; /* the terminator was cut off: the labels are still whole */
 }
 
+/* The first-byte test stays inline: most names are not in wire form. */
+static inline __attribute__((always_inline)) size_t ecs__dns_wire_decode(const char *s,
+                                                                         size_t n,
+                                                                         char *dst,
+                                                                         size_t cap) {
+    if (n < 3 || s[0] != '(') return 0;
+    return ecs__dns_wire_decode_labels(s, n, dst, cap);
+}
+
 /* Two-letter country-code TLDs often register names one level down, under
  * one of these second-level labels (example.co.uk, example.com.au). This is
  * the common set, not the public suffix list: under a suffix missing here the
  * registered label found is the second-level one, which is short and plain,
  * so a miss costs a detection, never a false alert. */
-static inline int ecs__dns_cc_second_level(const char *s, size_t n) {
+static inline __attribute__((always_inline)) int ecs__dns_cc_second_level(const char *s, size_t n) {
     static const char *const sld[] = {"ac",   "asso", "co", "com", "edu", "go", "gob",
                                       "gouv", "gov",  "ne", "net", "nom", "or", "org"};
     for (size_t k = 0; k < sizeof sld / sizeof sld[0]; k++) {
@@ -279,7 +292,10 @@ static inline int ecs__dns_cc_second_level(const char *s, size_t n) {
  * measuring this label alone separates the two. Empty labels (a trailing or
  * doubled dot) are skipped. A one-label name is its own registered label.
  * Sets (*off,*len) within s and returns 1, or returns 0 when s has no label. */
-static inline int ecs__dns_registered_label(const char *s, size_t n, size_t *off, size_t *len) {
+static inline __attribute__((always_inline)) int ecs__dns_registered_label(const char *s,
+                                                                           size_t n,
+                                                                           size_t *off,
+                                                                           size_t *len) {
     size_t start[3], size[3], i = n;
     int k = 0, pick;
     while (i > 0 && k < 3) {
@@ -346,7 +362,7 @@ static const unsigned char ecs__urlc[256] = {
 /* clang-format on */
 
 /* 1: (s,n) starts with "scheme://". Says nothing about the authority. */
-static inline int ecs__url_has_scheme(const char *s, size_t n, size_t *scheme_len) {
+static inline __attribute__((always_inline)) int ecs__url_has_scheme(const char *s, size_t n, size_t *scheme_len) {
     size_t i, lim;
     if (n == 0 || !((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z'))) return 0;
     lim = n < ECS_URL_SCHEME_MAX + 1 ? n : ECS_URL_SCHEME_MAX + 1;
@@ -356,12 +372,16 @@ static inline int ecs__url_has_scheme(const char *s, size_t n, size_t *scheme_le
     return 1;
 }
 
-/* 1 and *p filled: an absolute URL with a well-formed authority.
- * 0: not an absolute URL, or its authority is malformed. */
-static inline int ecs__url_parts(const char *s, size_t n, ecs_url_parts_t *p) {
+/* (s,n) is an absolute URL whose scheme is scheme_len bytes long.
+ * 1 and *p filled: the authority is well-formed. 0: it is malformed.
+ * ecs_derive_apply calls it from one place, so it is forced inline. */
+static inline __attribute__((always_inline)) int ecs__url_authority(const char *s,
+                                                                    size_t n,
+                                                                    size_t scheme_len,
+                                                                    ecs_url_parts_t *p) {
     size_t a, end, h, i;
-    if (!ecs__url_has_scheme(s, n, &p->scheme_len)) return 0;
-    a = p->scheme_len + 3;
+    p->scheme_len = scheme_len;
+    a = scheme_len + 3;
     /* One scan finds the end of the authority and the last '@' in it. */
     h = a;
     for (end = a; end < n; end++) {
@@ -409,63 +429,67 @@ static inline int ecs__url_parts(const char *s, size_t n, ecs_url_parts_t *p) {
 static inline __attribute__((always_inline)) int ecs_derive_apply(
     int xf, const char *val, size_t vlen, const char **out, size_t *out_len, char *buf, size_t bufcap) {
     switch (xf) {
-        case ECS_XF_URL_PATH: {
-            /* A path-only value is its own path. An absolute URL's path starts
-             * after the authority, and is "/" when the URL has none. */
-            size_t start = 0, n = vlen, sl;
-            ecs_url_parts_t up;
-            if (ecs__url_has_scheme(val, vlen, &sl)) {
-                if (!ecs__url_parts(val, vlen, &up)) return 0;
-                start = up.path_off;
-            }
-            for (size_t i = start; i < vlen; i++) {
-                if (val[i] == '?' || val[i] == '#') {
-                    n = i;
-                    break;
-                }
-            }
-            if (start > 0 && n == start) {
-                *out = "/";
-                *out_len = 1;
-                return 1;
-            }
-            *out = val + start;
-            *out_len = n - start;
-            return 1;
-        }
+        case ECS_XF_URL_PATH:
         case ECS_XF_URL_SCHEME:
         case ECS_XF_URL_DOMAIN:
-        case ECS_XF_URL_PORT: {
-            ecs_url_parts_t up;
-            if (!ecs__url_parts(val, vlen, &up)) return 0;
-            if (xf == ECS_XF_URL_SCHEME) {
-                *out = val;
-                *out_len = up.scheme_len;
-            } else if (xf == ECS_XF_URL_DOMAIN) {
-                *out = val + up.host_off;
-                *out_len = up.host_len;
-            } else {
-                if (up.port_len == 0) return 0;
-                *out = val + up.port_off;
-                *out_len = up.port_len;
-            }
-            return 1;
-        }
+        case ECS_XF_URL_PORT:
         case ECS_XF_URL_QUERY: {
-            /* The first '?' starts the query in a path-only value and in an
-             * absolute URL alike: the scheme and the authority hold none. A
-             * malformed absolute URL derives nothing. */
-            size_t q, e, sl;
+            /* One parse site for every URL transform, so the authority parser
+             * is inlined once. A malformed absolute URL derives nothing. */
             ecs_url_parts_t up;
-            if (ecs__url_has_scheme(val, vlen, &sl) && !ecs__url_parts(val, vlen, &up)) return 0;
-            for (q = 0; q < vlen && val[q] != '?' && val[q] != '#'; q++);
-            if (q >= vlen || val[q] != '?') return 0;
-            q++;
-            for (e = q; e < vlen && val[e] != '#'; e++);
-            if (e == q) return 0;
-            *out = val + q;
-            *out_len = e - q;
-            return 1;
+            size_t sl, i, q, e, start = 0, n = vlen;
+            int absolute = ecs__url_has_scheme(val, vlen, &sl);
+            if (absolute) {
+                if (!ecs__url_authority(val, vlen, sl, &up)) return 0;
+            } else if (xf != ECS_XF_URL_PATH && xf != ECS_XF_URL_QUERY) {
+                return 0;
+            }
+            switch (xf) {
+                case ECS_XF_URL_SCHEME:
+                    *out = val;
+                    *out_len = up.scheme_len;
+                    return 1;
+                case ECS_XF_URL_DOMAIN:
+                    *out = val + up.host_off;
+                    *out_len = up.host_len;
+                    return 1;
+                case ECS_XF_URL_PORT:
+                    if (up.port_len == 0) return 0;
+                    *out = val + up.port_off;
+                    *out_len = up.port_len;
+                    return 1;
+                case ECS_XF_URL_PATH:
+                    /* A path-only value is its own path. An absolute URL's
+                     * path starts after the authority, and is "/" when the
+                     * URL has none. */
+                    if (absolute) start = up.path_off;
+                    for (i = start; i < vlen; i++) {
+                        if (val[i] == '?' || val[i] == '#') {
+                            n = i;
+                            break;
+                        }
+                    }
+                    if (start > 0 && n == start) {
+                        *out = "/";
+                        *out_len = 1;
+                        return 1;
+                    }
+                    *out = val + start;
+                    *out_len = n - start;
+                    return 1;
+                default:
+                    /* The first '?' starts the query in a path-only value and
+                     * in an absolute URL alike: the scheme and the authority
+                     * hold none. */
+                    for (q = 0; q < vlen && val[q] != '?' && val[q] != '#'; q++);
+                    if (q >= vlen || val[q] != '?') return 0;
+                    q++;
+                    for (e = q; e < vlen && val[e] != '#'; e++);
+                    if (e == q) return 0;
+                    *out = val + q;
+                    *out_len = e - q;
+                    return 1;
+            }
         }
         case ECS_XF_IDENTITY:
             *out = val;
