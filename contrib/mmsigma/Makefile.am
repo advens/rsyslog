@@ -13,12 +13,22 @@
 pkglib_LTLIBRARIES = mmsigma.la
 
 mmsigma_la_SOURCES = mmsigma.c mmsigma_atomic.h
+# enrich.h (libenrich's thrt_logic.h) takes the hardware CRC32C path only
+# under __SSE4_2__ / __ARM_FEATURE_CRC32, and warns otherwise. Pin the
+# matching -march for the target CPUs (x86-64-v2 / ARMv8 with CRC), as
+# mmenrich does. host_cpu is substituted by AC_CANONICAL_HOST.
+mmsigma_archflags_amd64   = -march=x86-64-v2 -msse4.2
+mmsigma_archflags_x86_64  = -march=x86-64-v2 -msse4.2
+mmsigma_archflags_aarch64 = -march=armv8-a+crc
+mmsigma_archflags_arm64   = -march=armv8-a+crc
+MMSIGMA_ARCHFLAGS = $(mmsigma_archflags_@host_cpu@)
 # -I../ecs_derive: shared ECS derived-field layer. The prevalence table is
 # read through libenrich (pkg-config enrich). OpenSSL, when rsyslog is built
 # with it, verifies signed artifacts (verifykey).
 mmsigma_la_CPPFLAGS = $(RSRT_CFLAGS) $(PTHREADS_CFLAGS) $(JSON_C_CFLAGS) \
                       $(LIBLOGNORM_CFLAGS) $(LIBSIGMA_CFLAGS) $(LIBENRICH_CFLAGS) \
                       $(OPENSSL_CFLAGS) -I$(srcdir)/../ecs_derive
+mmsigma_la_CFLAGS = $(AM_CFLAGS) $(MMSIGMA_ARCHFLAGS)
 mmsigma_la_LDFLAGS = -module -avoid-version
 # -lm: ecs_derive.h's DNS-entropy feature uses log2() in the module field
 # resolver (mmnormalize/mmjsonparse declare -lm the same way).
