@@ -19,6 +19,7 @@ mmenrich_la_SOURCES = mmenrich.c \
                       thrt_miner.h \
                       mmenrich_atomic.h \
                       enrich_json.h \
+                      cti_field.h \
                       thrt_payload.h \
                       thrt_ua.h \
                       thrt_tld.h
@@ -72,6 +73,8 @@ tld_lookup_CFLAGS = -O3 -Wall -Wextra $(MMENRICH_ARCHFLAGS)
 tld_lookup_LDADD = $(LIBFASTJSON_LIBS)
 
 EXTRA_DIST = fuzz_miner.c \
+             cti_field.csv \
+             test_cti_field.c \
              test_ecs_derive.c \
              test_file_cache.c \
              test_party_threat.c \

@@ -15,6 +15,9 @@ test_file_cache
 test_file_cache_san
 test_party_threat
 test_party_threat_san
+test_cti_field
+test_cti_field_san
+cti_build/
 test_thrt_payload
 test_thrt_payload_san
 fuzz_miner

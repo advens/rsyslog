@@ -1,0 +1,4 @@
+url,http://www.evil.example/a/b?x=1,80,phishing,testfeed,green
+domain,bad.example,70,malware,testfeed,green
+email,phish@mail.example,60,phishing,testfeed,green
+ip,192.0.2.66,90,c2,testfeed,green

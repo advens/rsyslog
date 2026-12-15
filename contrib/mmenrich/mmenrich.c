@@ -60,6 +60,7 @@
 /* libenrich: the .thrt, overlay and .prev lookups, their policy and reload */
 #include "enrich.h"
 #include "enrich_json.h"
+#include "cti_field.h"
 #include "thrt_miner.h"
 #include "thrt_ua.h" /* UA identification table */
 #include "thrt_tld.h" /* TLD identification table */
@@ -131,6 +132,8 @@ typedef struct {
     uchar* key; /* Source key, e.g., "!parsed!src_ip" */
     uchar* target; /* Target path, e.g., "!cti!source!ip" */
     uchar* turbo_key; /* Turbo key, e.g., "parsed.src_ip" (computed from key at config time) */
+    int type; /* ENRICH_TYPE_* the field holds: from "key:target:type", or its ECS role */
+    sbool url_join; /* a host field looked up as a URL with url.original's path */
 } key_mapping_t;
 
 /* ============================================================================
@@ -1254,6 +1257,9 @@ BEGINnewActInst
         } else if (!strcmp(actpblk.descr[i].name, "mappings")) {
             /* Parse array of key:target mappings for V4 mode
              * Format: ["!parsed!src_ip:!cti!source!ip", "!parsed!dst_ip:!cti!destination!ip"]
+             * An optional third part names the indicator type the field holds:
+             * "!url!domain:!cti!url:host". Without it the type comes from the
+             * field's ECS role (cti_field_type), or from the value's shape.
              */
             struct cnfarray* arr = pvals[i].val.d.ar;
             pData->numMappings = arr->nmemb;
@@ -1275,8 +1281,25 @@ BEGINnewActInst
                 }
 
                 *colon = '\0';
-                pData->mappings[j].key = (uchar*)strdup(mappingStr);
-                pData->mappings[j].target = (uchar*)strdup(colon + 1);
+                {
+                    char* tcolon = strchr(colon + 1, ':');
+                    int have_type = 0;
+                    if (tcolon != NULL) {
+                        *tcolon = '\0';
+                        if (!cti_type_from_word(tcolon + 1, &pData->mappings[j].type)) {
+                            LogError(0, RS_RET_CONFIG_ERROR,
+                                     "mmenrich: mapping '%s' names an unknown type '%s' (auto, ip, host, domain, "
+                                     "url, digest, email or other)",
+                                     mappingStr, tcolon + 1);
+                            free(mappingStr);
+                            ABORT_FINALIZE(RS_RET_CONFIG_ERROR);
+                        }
+                        have_type = 1;
+                    }
+                    pData->mappings[j].key = (uchar*)strdup(mappingStr);
+                    pData->mappings[j].target = (uchar*)strdup(colon + 1);
+                    if (!have_type) pData->mappings[j].type = -1; /* from the ECS role, below */
+                }
 
                 /* Compute turbo_key: convert "!parsed!src_ip" -> "parsed.src_ip"
                  * for the dotted field read (tf_get) in the hot path.
@@ -1292,6 +1315,13 @@ BEGINnewActInst
                     }
                     pData->mappings[j].turbo_key = (uchar*)tk;
                 }
+                if (pData->mappings[j].type < 0)
+                    pData->mappings[j].type = cti_field_type((const char*)pData->mappings[j].turbo_key);
+                /* url.domain is looked up with the request's path, so a URL
+                 * indicator matches a log that splits host and path. */
+                pData->mappings[j].url_join = pData->mappings[j].turbo_key != NULL &&
+                                              pData->mappings[j].type == ENRICH_TYPE_HOST &&
+                                              strcmp((const char*)pData->mappings[j].turbo_key, "url.domain") == 0;
 
                 DBGPRINTF("mmenrich: mapping[%d] key='%s' target='%s' turbo_key='%s'\n", j, pData->mappings[j].key,
                           pData->mappings[j].target,
@@ -1681,6 +1711,9 @@ static rsRetVal process_lookup_mode_v4_mappings(
     instanceData* pData, const enrich_snap_t* snap, smsg_t* pMsg, const tf_ctx_t* tf, enrich_event_t* ev) {
     DEFiRet;
     uint32_t lflags = enrich_lookup_flags(pData->enrich);
+    /* Holds a host joined to its path; val may point here until the end of
+     * the mapping's iteration. */
+    char ubuf[CTI_URL_MAX];
 
     memset(ev, 0, sizeof *ev);
     if (!pData->mappings || pData->numMappings == 0) FINALIZE;
@@ -1707,9 +1740,34 @@ static rsRetVal process_lookup_mode_v4_mappings(
             continue;
         }
         if (!val || vlen == 0) continue;
+        /* The field's own value: GeoIP reads it, not a joined URL. */
+        const char* fval = val;
+        size_t flen = vlen;
+        (void)fval; /* read only with GeoIP */
+        (void)flen;
 
-        /* A value too long or holding a NUL is not an indicator. */
-        if (enrich_lookup(snap, lflags, val, vlen, &res) < 0) continue;
+        /* A host from url.domain is looked up as a URL with the request's
+         * path: the URL lookup tries the URL, then its host and parent
+         * domains, so it finds what a host lookup finds and URL indicators
+         * too. Without a path, the host is looked up alone. */
+        {
+            int type = mapping->type;
+            if (mapping->url_join) {
+                const char* orig = NULL;
+                const char* uval = NULL;
+                size_t olen = 0, ulen;
+                if (tf_get(tf, "url.original", &orig, &olen) != 0) olen = 0;
+                ulen = cti_url_value(val, vlen, orig, olen, ubuf, sizeof ubuf, &uval);
+                if (ulen > 0) {
+                    val = uval;
+                    vlen = ulen;
+                    type = ENRICH_TYPE_URL;
+                }
+            }
+            /* A value too long, holding a NUL, or not of its type is not an
+             * indicator. */
+            if (enrich_lookup_as(snap, lflags, type, val, vlen, &res) < 0) continue;
+        }
         /* A full whitelist hides the value: no CTI, no GeoIP. */
         if (res.flags & ENRICH_R_SUPPRESSED) continue;
         enrich_event_fold(ev, &res);
@@ -1741,9 +1799,9 @@ static rsRetVal process_lookup_mode_v4_mappings(
             int ip_af = res.kind == ENRICH_KIND_IPV4 ? AF_INET : AF_INET6;
             sbool is_private = (res.flags & ENRICH_R_PRIVATE) != 0;
             const char* valStr = vbuf;
-            if (vlen >= sizeof vbuf) continue;
-            memcpy(vbuf, val, vlen);
-            vbuf[vlen] = '\0';
+            if (flen >= sizeof vbuf) continue;
+            memcpy(vbuf, fval, flen);
+            vbuf[flen] = '\0';
             if (inet_pton(ip_af, vbuf, ip_af == AF_INET ? (void*)&addr4 : (void*)&addr6) != 1) continue;
             /* --- GeoIP enrichment - ECS-compliant injection --- */
             /* Derive ECS base from turbo_key: "source.ip" / eve "src_ip" -> "!source"
