@@ -138,6 +138,11 @@
         #define PRAGMA_DIAGNOSTIC_PUSH
         #define PRAGMA_DIAGNOSTIC_POP
     #endif
+    #if (__GNUC__ >= 6) || defined(__clang__)
+        #define PRAGMA_IGNORE_Wnull_dereference _Pragma("GCC diagnostic ignored \"-Wnull-dereference\"")
+    #else
+        #define PRAGMA_IGNORE_Wnull_dereference
+    #endif
 #else
     #define PRAGMA_IGNORE_Wswitch_enum
     #define PRAGMA_IGNORE_Wsign_compare
@@ -153,6 +158,7 @@
     #define PRAGMA_IGNORE_Wunknown_attribute
     #define PRAGMA_IGNORE_Wunknown_warning_option
     #define PRAGMA_IGNORE_Wjump_misses_init
+    #define PRAGMA_IGNORE_Wnull_dereference
     #define PRAGMA_DIAGNOSTIC_PUSH
     #define PRAGMA_DIAGNOSTIC_POP
 #endif
