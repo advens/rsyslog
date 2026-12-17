@@ -89,3 +89,13 @@ ECS_DERIVE("dns.question.name_max_label", "dns.question.name", ECS_XF_DNS_MAX_LA
  * does not. */
 ECS_DERIVE("dns.question.registered_label_entropy", "dns.question.name", ECS_XF_DNS_DOMAIN_ENTROPY)
 ECS_DERIVE("dns.question.registered_label_digit_ratio", "dns.question.name", ECS_XF_DNS_DOMAIN_DIGIT_RATIO)
+
+/* --- source: user_agent.original (web servers, proxies) ------------------ */
+
+/* user_agent.name, the client family (python, curl, chrome, scanner...), from
+ * the first product token: one rule can count distinct tool families per
+ * source, or match an automation client by name, whatever version string
+ * the tool sends. The token-to-family aliases come from a file the module
+ * loads at startup; see ECS_XF_UA_FAMILY in ecs_derive.h. A tool that sends a
+ * browser UA classifies as that browser. */
+ECS_DERIVE("user_agent.name", "user_agent.original", ECS_XF_UA_FAMILY)
