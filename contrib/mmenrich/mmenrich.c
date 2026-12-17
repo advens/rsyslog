@@ -80,6 +80,7 @@
  * and snapshot lifecycle, all provided here. */
 #include <lognorm-turbo.h>
 #include "ecs_derive.h" /* ECS derived-field layer (url.path ...) */
+#include "ua_family.h" /* user_agent.name aliases for the derive layer */
 #include "turbo_field.h" /* parsed fields as a template reads $! */
 #include "prev_live.h" /* this host's counter file; another process publishes it */
 #include "thrt_file_cache.h" /* process-wide inode-keyed MMDB cache */
@@ -484,6 +485,11 @@ typedef struct wrkrInstanceData {
  * table is freed THRT_RETIRE_GRACE_S after its last holder lets it go,
  * so a worker still classifying against it keeps a valid table. */
 static thrt_file_cache_t* g_uaCache = NULL;
+/* The user_agent.name aliases (ua_family_file). The derive layer reads one
+ * table per process, so every action names the same file. Loaded while the
+ * configuration loads, before any event, and freed at module exit. */
+static ecs_ua_aliases_t* g_uaFamily = NULL;
+static char* g_uaFamilyPath = NULL;
 static thrt_file_cache_t* g_tldCache = NULL;
 #ifdef HAVE_MMENRICH_GEOIP
 static thrt_file_cache_t* g_geoipCache = NULL;
@@ -522,6 +528,7 @@ static struct cnfparamdescr actpdescr[] = {
     {"geoip_asn_cache_size", eCmdHdlrInt, 0},
     {"prevalence_db", eCmdHdlrString, 0}, /* prevalence .prev (rarity prior) */
     {"ua_file", eCmdHdlrString, 0}, /* UA identification table */
+    {"ua_family_file", eCmdHdlrString, 0}, /* user_agent.name aliases */
     {"tld_file", eCmdHdlrString, 0}}; /* TLD identification table */
 
 static struct cnfparamblk actpblk = {CNFPARAMBLK_VERSION, sizeof(actpdescr) / sizeof(struct cnfparamdescr), actpdescr};
@@ -755,6 +762,35 @@ static void* tld_cache_load(const char* path) {
 
 static void tld_cache_free_payload(void* payload) {
     tld_table_free((tld_table_t*)payload);
+}
+
+/* Load the user_agent.name aliases once for the process. path is freed. */
+static rsRetVal ua_family_configure(char* path) {
+    DEFiRet;
+    char err[160];
+    if (path == NULL) ABORT_FINALIZE(RS_RET_OUT_OF_MEMORY);
+    if (g_uaFamilyPath != NULL) {
+        if (strcmp(g_uaFamilyPath, path) != 0) {
+            LogError(0, RS_RET_INVALID_PARAMS,
+                     "mmenrich: ua_family_file '%s' differs from '%s' in another action; "
+                     "every action must name the same file",
+                     path, g_uaFamilyPath);
+            ABORT_FINALIZE(RS_RET_INVALID_PARAMS);
+        }
+        FINALIZE;
+    }
+    g_uaFamily = ua_family_load(path, err, sizeof err);
+    if (g_uaFamily == NULL) {
+        LogError(0, RS_RET_CONF_PARAM_INVLD, "mmenrich: ua_family_file '%s': %s", path, err);
+        ABORT_FINALIZE(RS_RET_CONF_PARAM_INVLD);
+    }
+    ecs_ua_aliases_use(g_uaFamily);
+    g_uaFamilyPath = path;
+    path = NULL;
+    LogMsg(0, RS_RET_OK, LOG_INFO, "mmenrich: %u user-agent family aliases from %s", g_uaFamily->count, g_uaFamilyPath);
+finalize_it:
+    free(path);
+    RETiRet;
 }
 
 static void thrt_caches_ensure(void) {
@@ -1368,6 +1404,9 @@ BEGINnewActInst
 
         } else if (!strcmp(actpblk.descr[i].name, "ua_file")) {
             pData->uaPath = (uchar*)es_str2cstr(pvals[i].val.d.estr, NULL);
+
+        } else if (!strcmp(actpblk.descr[i].name, "ua_family_file")) {
+            CHKiRet(ua_family_configure(es_str2cstr(pvals[i].val.d.estr, NULL)));
 
         } else if (!strcmp(actpblk.descr[i].name, "tld_file")) {
             pData->tldPath = (uchar*)es_str2cstr(pvals[i].val.d.estr, NULL);
@@ -2442,6 +2481,11 @@ BEGINmodExit
     if (mmenrichStats != NULL) statsobj.Destruct(&mmenrichStats);
     objRelease(statsobj, CORE_COMPONENT);
     thrt_caches_destroy();
+    ecs_ua_aliases_use(NULL);
+    ecs_ua_aliases_free(g_uaFamily);
+    g_uaFamily = NULL;
+    free(g_uaFamilyPath);
+    g_uaFamilyPath = NULL;
     free(g_prevLivePath);
     g_prevLivePath = NULL;
     memset(g_prevKey, 0, sizeof g_prevKey);

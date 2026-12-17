@@ -42,13 +42,15 @@
 #define ECS_DERIVE_H
 
 #include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h> /* the user-agent alias table, built once at startup */
 #include <string.h>
 #include <math.h> /* log2 for the DNS entropy feature */
 #include <stdio.h> /* snprintf for computed-numeric transforms */
 
-/* Scratch buffer a caller must provide for COMPUTED transforms. Longest output
- * is a small signed integer; 24 bytes is ample. */
-#define ECS_DERIVE_BUFSZ 24
+/* Scratch buffer a caller must provide for COMPUTED transforms. The longest
+ * output is a user-agent product token of ECS_UA_TOKEN_MAX bytes and its NUL. */
+#define ECS_DERIVE_BUFSZ 40
 
 /* Transform ids. A row's transform decides how source -> derived is computed.
  * Names mirror the tokens used in ecs_derive_table.def. */
@@ -72,7 +74,8 @@ typedef enum {
     ECS_XF_URL_SCHEME, /* scheme, without "://"                                 */
     ECS_XF_URL_DOMAIN, /* host; an IPv6 literal keeps its brackets              */
     ECS_XF_URL_PORT, /* port digits, only when the URL states one            */
-    ECS_XF_URL_QUERY /* text between '?' and '#', without the '?'            */
+    ECS_XF_URL_QUERY, /* text between '?' and '#', without the '?'            */
+    ECS_XF_UA_FAMILY /* client family from the first product token        */
 } ecs_derive_transform_t;
 
 /* c * log2(c) for c = 0..255, so the entropy loop needs no log2 per
@@ -421,6 +424,197 @@ static inline __attribute__((always_inline)) int ecs__url_authority(const char *
     return 1;
 }
 
+/* user_agent.name: the client family, read from the first product token of
+ * user_agent.original (RFC 9110: the bytes before the first '/' or blank),
+ * ASCII-lowercased.
+ *  - "mozilla" is a browser: the product tokens after it name it, checked
+ *    in a fixed order (Edg, OPR, Chrome, Firefox, Safari), so a Chrome UA
+ *    that also says Safari is chrome. None of them gives "browser".
+ *  - An empty value, or "-" (a web server's mark for no header), is "empty".
+ *  - Any other token is looked up in the alias table (python-requests is
+ *    python, zgrab is scanner); a token not in it is its own family, cut to
+ *    ECS_UA_TOKEN_MAX bytes at a character boundary, so an unknown tool still
+ *    counts as one family.
+ * The alias table is read from a file at startup (ecs_ua_aliases_new/_add,
+ * then ecs_ua_aliases_use) and only read while events run. */
+#define ECS_UA_TOKEN_MAX 32
+
+typedef struct {
+    uint32_t hash;
+    uint8_t key_len; /* 0: an empty slot */
+    uint8_t family_len;
+    char key[ECS_UA_TOKEN_MAX];
+    char family[ECS_UA_TOKEN_MAX + 1];
+} ecs_ua_alias_t;
+
+typedef struct {
+    uint32_t mask; /* slot count - 1; the count is a power of two */
+    uint32_t count;
+    ecs_ua_alias_t *slot;
+} ecs_ua_aliases_t;
+
+/* The table this translation unit's ECS_XF_UA_FAMILY reads. NULL: no alias,
+ * every token is its own family. */
+static __attribute__((unused)) const ecs_ua_aliases_t *ecs__ua_aliases;
+
+static inline __attribute__((always_inline)) unsigned char ecs__ascii_lower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c - 'A' + 'a') : c;
+}
+
+#define ECS_UA_FNV_BASIS 2166136261u
+#define ECS_UA_FNV_PRIME 16777619u
+
+/* A table with room for n aliases, at most half full. NULL on overflow or
+ * when memory runs out. */
+static __attribute__((unused)) ecs_ua_aliases_t *ecs_ua_aliases_new(size_t n) {
+    ecs_ua_aliases_t *t;
+    size_t slots = 16;
+    if (n > 65536) return NULL;
+    while (slots < 2 * n) slots <<= 1;
+    t = (ecs_ua_aliases_t *)calloc(1, sizeof *t);
+    if (t == NULL) return NULL;
+    t->slot = (ecs_ua_alias_t *)calloc(slots, sizeof *t->slot);
+    if (t->slot == NULL) {
+        free(t);
+        return NULL;
+    }
+    t->mask = (uint32_t)(slots - 1);
+    return t;
+}
+
+static __attribute__((unused)) void ecs_ua_aliases_free(ecs_ua_aliases_t *t) {
+    if (t == NULL) return;
+    free(t->slot);
+    free(t);
+}
+
+/* Map the product token key to family. Both are 1 to ECS_UA_TOKEN_MAX
+ * printable ASCII bytes, and key holds no '/' or blank; both are stored
+ * lowercased. 0 on success, -1 for an invalid pair, -2 for a key already
+ * mapped, -3 when the table is half full. */
+static __attribute__((unused)) int ecs_ua_aliases_add(
+    ecs_ua_aliases_t *t, const char *key, size_t klen, const char *family, size_t flen) {
+    ecs_ua_alias_t e;
+    uint32_t i;
+    if (t == NULL || key == NULL || family == NULL) return -1;
+    if (klen == 0 || klen > ECS_UA_TOKEN_MAX || flen == 0 || flen > ECS_UA_TOKEN_MAX) return -1;
+    memset(&e, 0, sizeof e);
+    e.hash = ECS_UA_FNV_BASIS;
+    for (size_t k = 0; k < klen; k++) {
+        unsigned char c = (unsigned char)key[k];
+        if (c <= ' ' || c >= 0x7f || c == '/') return -1;
+        c = ecs__ascii_lower(c);
+        e.key[k] = (char)c;
+        e.hash = (e.hash ^ c) * ECS_UA_FNV_PRIME;
+    }
+    for (size_t k = 0; k < flen; k++) {
+        unsigned char c = (unsigned char)family[k];
+        if (c < ' ' || c >= 0x7f) return -1;
+        e.family[k] = (char)ecs__ascii_lower(c);
+    }
+    e.key_len = (uint8_t)klen;
+    e.family_len = (uint8_t)flen;
+    if (2 * ((size_t)t->count + 1) > (size_t)t->mask + 1) return -3;
+    for (i = e.hash & t->mask;; i = (i + 1) & t->mask) {
+        ecs_ua_alias_t *s = &t->slot[i];
+        if (s->key_len == 0) {
+            *s = e;
+            t->count++;
+            return 0;
+        }
+        if (s->hash == e.hash && s->key_len == klen && memcmp(s->key, e.key, klen) == 0) return -2;
+    }
+}
+
+/* Make t the table this translation unit reads. Call it before events run,
+ * or while none runs; the caller keeps t alive until it installs another. */
+static __attribute__((unused)) void ecs_ua_aliases_use(const ecs_ua_aliases_t *t) {
+    ecs__ua_aliases = t;
+}
+
+static inline __attribute__((always_inline)) int ecs__ieq(const char *s, const char *lower, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (ecs__ascii_lower((unsigned char)s[i]) != (unsigned char)lower[i]) return 0;
+    return 1;
+}
+
+/* The browser a "Mozilla/..." UA names, from the product tokens after it,
+ * in one pass. */
+static __attribute__((unused)) int ecs__ua_browser(const char *s, size_t n, const char **out, size_t *out_len) {
+    static const struct {
+        const char *name;
+        size_t len;
+    } fam[] = {{"edge", 4}, {"opera", 5}, {"chrome", 6}, {"firefox", 7}, {"safari", 6}, {"browser", 7}};
+    size_t start = 0;
+    int best = 5;
+    for (size_t i = 0; i < n && best > 0; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '/') {
+            size_t len = i - start;
+            int k = -1;
+            if (len == 3)
+                k = ecs__ieq(s + start, "edg", 3) ? 0 : ecs__ieq(s + start, "opr", 3) ? 1 : -1;
+            else if (len == 6)
+                k = ecs__ieq(s + start, "chrome", 6) ? 2 : ecs__ieq(s + start, "safari", 6) ? 4 : -1;
+            else if (len == 7)
+                k = ecs__ieq(s + start, "firefox", 7) ? 3 : -1;
+            if (k >= 0 && k < best) best = k;
+            start = i + 1;
+        } else if (c == ' ' || c == '\t' || c == '(' || c == ')' || c == ';' || c == ',') {
+            start = i + 1;
+        }
+    }
+    *out = fam[best].name;
+    *out_len = fam[best].len;
+    return 1;
+}
+
+static __attribute__((unused)) int ecs__ua_family(
+    const char *val, size_t vlen, const char **out, size_t *out_len, char *buf, size_t bufcap) {
+    const ecs_ua_aliases_t *t = ecs__ua_aliases;
+    size_t i = 0, tok, n;
+    uint32_t h = ECS_UA_FNV_BASIS;
+    while (i < vlen && (val[i] == ' ' || val[i] == '\t')) i++;
+    if (i == vlen || (vlen - i == 1 && val[i] == '-')) {
+        *out = "empty";
+        *out_len = 5;
+        return 1;
+    }
+    if (bufcap <= ECS_UA_TOKEN_MAX) return 0;
+    tok = i;
+    for (; i < vlen; i++) {
+        unsigned char c = (unsigned char)val[i];
+        if (c == '/' || c == ' ' || c == '\t') break;
+        c = ecs__ascii_lower(c);
+        if (i - tok < ECS_UA_TOKEN_MAX) buf[i - tok] = (char)c;
+        h = (h ^ c) * ECS_UA_FNV_PRIME;
+    }
+    n = i - tok;
+    if (n == 0) return 0;
+    if (n == 7 && memcmp(buf, "mozilla", 7) == 0) return ecs__ua_browser(val + i, vlen - i, out, out_len);
+    if (t != NULL && n <= ECS_UA_TOKEN_MAX) {
+        for (uint32_t j = h & t->mask;; j = (j + 1) & t->mask) {
+            const ecs_ua_alias_t *a = &t->slot[j];
+            if (a->key_len == 0) break;
+            if (a->hash == h && a->key_len == n && memcmp(a->key, buf, n) == 0) {
+                *out = a->family;
+                *out_len = a->family_len;
+                return 1;
+            }
+        }
+    }
+    if (n > ECS_UA_TOKEN_MAX) {
+        /* Cut before a UTF-8 character the limit would split. */
+        n = ECS_UA_TOKEN_MAX;
+        while (n > 0 && ((unsigned char)val[tok + n] & 0xC0) == 0x80) n--;
+        if (n == 0) return 0;
+    }
+    buf[n] = '\0';
+    *out = buf;
+    *out_len = n;
+    return 1;
+}
+
 /* Apply one transform to a borrowed source value (val,vlen). SLICE transforms
  * set (*out,*out_len) to a borrowed slice of `val`, or of a static string;
  * COMPUTED transforms format an integer into `buf` (>= ECS_DERIVE_BUFSZ) and
@@ -667,6 +861,8 @@ static inline __attribute__((always_inline)) int ecs_derive_apply(
             *out_len = (size_t)n;
             return 1;
         }
+        case ECS_XF_UA_FAMILY:
+            return ecs__ua_family(val, vlen, out, out_len, buf, bufcap);
         default:
             return 0;
     }

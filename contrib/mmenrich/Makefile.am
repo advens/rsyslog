@@ -22,7 +22,8 @@ mmenrich_la_SOURCES = mmenrich.c \
                       cti_field.h \
                       thrt_payload.h \
                       thrt_ua.h \
-                      thrt_tld.h
+                      thrt_tld.h \
+                      ua_family.h
 
 # Guarantee the hardware CRC32C path on the target CPUs (x86-64-v2 / ARMv8.2+),
 # independent of how the port's CPUTYPE propagates into this automake sub-build.

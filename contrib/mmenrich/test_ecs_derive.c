@@ -280,6 +280,89 @@ int main(void) {
               "an unknown field name does not resolve");
     }
 
+    printf("user agent family\n");
+    {
+        static const char chrome[] =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0.0.0 Safari/537.36";
+        static const char edge[] =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0.0.0 Safari/537.36 Edg/120.0.2210.91";
+        static const char opera[] =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/119.0.0.0 Safari/537.36 OPR/105.0.0.0";
+        static const char* const pairs[][2] = {
+            {"python-requests", "python"}, {"Go-http-client", "go"}, {"zgrab", "scanner"}, {"ffuf", "fuzzer"}};
+        const char* out = NULL;
+        size_t olen = 0;
+        char buf[ECS_DERIVE_BUFSZ], small[ECS_UA_TOKEN_MAX];
+        char longtok[64];
+        ecs_ua_aliases_t* t;
+
+        xf_eq(ECS_XF_UA_FAMILY, "", "empty", "an empty user agent is empty");
+        xf_eq(ECS_XF_UA_FAMILY, "-", "empty", "a web server's '-' is empty");
+        xf_eq(ECS_XF_UA_FAMILY, "  ", "empty", "a blank user agent is empty");
+        xf_eq(ECS_XF_UA_FAMILY, chrome, "chrome", "Chrome also names Safari and stays chrome");
+        xf_eq(ECS_XF_UA_FAMILY, edge, "edge", "Edg wins over Chrome and Safari");
+        xf_eq(ECS_XF_UA_FAMILY, opera, "opera", "OPR wins over Chrome and Safari");
+        xf_eq(ECS_XF_UA_FAMILY, "Mozilla/5.0 (X11; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0", "firefox",
+              "Firefox");
+        xf_eq(ECS_XF_UA_FAMILY,
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) "
+              "Version/17.1 Safari/605.1.15",
+              "safari", "Safari alone");
+        xf_eq(ECS_XF_UA_FAMILY, "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", "browser",
+              "a Mozilla UA naming no known browser is browser");
+        xf_eq(ECS_XF_UA_FAMILY, "MOZILLA/5.0 (x) CHROME/1", "chrome", "product tokens ignore case");
+        xf_eq(ECS_XF_UA_FAMILY, "Mozilla/5.0 (x) XChrome/1", "browser", "a token must be the whole name");
+        xf_eq(ECS_XF_UA_FAMILY, "curl/8.4.0", "curl", "a tool is its own family");
+        xf_eq(ECS_XF_UA_FAMILY, " curl/8.4.0", "curl", "leading blanks are skipped");
+        xf_eq(ECS_XF_UA_FAMILY, "sqlmap/1.7.2#stable (https://sqlmap.org)", "sqlmap", "the token stops at '/'");
+        xf_eq(ECS_XF_UA_FAMILY, "Nmap Scripting Engine", "nmap", "the token stops at a blank");
+        xf_eq(ECS_XF_UA_FAMILY, "python-requests/2.31.0", "python-requests", "no table: the token itself");
+        check(!ecs_derive_apply(ECS_XF_UA_FAMILY, "/1.0", 4, &out, &olen, buf, sizeof buf),
+              "a value starting with '/' names no product");
+        check(!ecs_derive_apply(ECS_XF_UA_FAMILY, "curl/8", 6, &out, &olen, small, sizeof small),
+              "a buffer too small for a token derives nothing");
+
+        memset(longtok, 'a', 40);
+        memcpy(longtok + 40, "/1", 3);
+        check(ecs_derive_apply(ECS_XF_UA_FAMILY, longtok, strlen(longtok), &out, &olen, buf, sizeof buf) &&
+                  olen == ECS_UA_TOKEN_MAX && memcmp(out, longtok, olen) == 0,
+              "a long token is cut to ECS_UA_TOKEN_MAX bytes");
+        memset(longtok, 'a', 31);
+        memcpy(longtok + 31, "\xc3\xa9xyz/1", 8);
+        check(ecs_derive_apply(ECS_XF_UA_FAMILY, longtok, strlen(longtok), &out, &olen, buf, sizeof buf) && olen == 31,
+              "the cut does not split a UTF-8 character");
+
+        t = ecs_ua_aliases_new(sizeof pairs / sizeof pairs[0]);
+        check(t != NULL, "an alias table is built");
+        for (size_t i = 0; t != NULL && i < sizeof pairs / sizeof pairs[0]; i++)
+            check(ecs_ua_aliases_add(t, pairs[i][0], strlen(pairs[i][0]), pairs[i][1], strlen(pairs[i][1])) == 0,
+                  "an alias is added");
+        check(ecs_ua_aliases_add(t, "ZGRAB", 5, "x", 1) == -2, "keys ignore case: ZGRAB is zgrab again");
+        check(ecs_ua_aliases_add(t, "a/b", 3, "x", 1) == -1, "a key holding '/' is refused");
+        check(ecs_ua_aliases_add(t, "a b", 3, "x", 1) == -1, "a key holding a blank is refused");
+        check(ecs_ua_aliases_add(t, "abc", 3, "", 0) == -1, "an empty family is refused");
+        check(ecs_ua_aliases_add(t, longtok, 33, "x", 1) == -1, "a key over ECS_UA_TOKEN_MAX is refused");
+        ecs_ua_aliases_use(t);
+        xf_eq(ECS_XF_UA_FAMILY, "python-requests/2.31.0", "python", "an alias names the family");
+        xf_eq(ECS_XF_UA_FAMILY, "Python-Requests/2.31.0", "python", "the alias ignores the token's case");
+        xf_eq(ECS_XF_UA_FAMILY, "Go-http-client/1.1", "go", "an alias stored with capitals matches");
+        xf_eq(ECS_XF_UA_FAMILY, "curl/8.4.0", "curl", "a token with no alias is still itself");
+        xf_eq(ECS_XF_UA_FAMILY, chrome, "chrome", "the table does not touch browsers");
+        {
+            static const char* const ua_rows[][2] = {{"user_agent.original", "zgrab/0.x"}};
+            fake_src_t f = {ua_rows, 1};
+            check(ecs_derive_lookup("user_agent.name", fake_get, &f, &out, &olen, buf, sizeof buf) && olen == 7 &&
+                      memcmp(out, "scanner", 7) == 0,
+                  "user_agent.name derives from user_agent.original");
+        }
+        ecs_ua_aliases_use(NULL);
+        ecs_ua_aliases_free(t);
+        xf_eq(ECS_XF_UA_FAMILY, "python-requests/2.31.0", "python-requests", "a released table is no longer read");
+    }
+
     printf("geo base\n");
     {
         char gbuf[32];
