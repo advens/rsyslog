@@ -127,9 +127,9 @@ test-party:
 	./test_party_threat_san
 
 # Field types, mapping type words and the host + path URL, then the same
-# lookups mmenrich makes against a .thrt the libenrich CLI builds from
-# cti_field.csv. Links the libenrich library sources from ENRICH_SRC.
-ENRICH_BIN ?= $(ENRICH_SRC)/../build/enrich
+# lookups mmenrich makes against a .thrt that thrtutil, built from
+# ENRICH_SRC, writes from cti_field.csv. Links the libenrich library
+# sources from ENRICH_SRC. thrtutil needs libc only.
 CTI_SRCS = test_cti_field.c $(ENRICH_SRC)/enrich_lib.c $(ENRICH_SRC)/enrich_version.c
 # The libenrich sources build the way libenrich does: the POSIX feature
 # macro on Linux and FreeBSD, the default namespace on Darwin.
@@ -140,8 +140,8 @@ CTI_CSTD = -std=c11 -D_POSIX_C_SOURCE=200809L
 endif
 test-cti:
 	rm -rf cti_build && mkdir cti_build
-	printf '{"output": "cti_build/cti.thrt", "feeds": [{"name": "testfeed", "type": "csv", "layer": "cti", "path": "cti_field.csv"}]}\n' >cti_build/enrich.json
-	$(ENRICH_BIN) -c cti_build/enrich.json build >/dev/null
+	$(CC) $(CTI_CSTD) -O2 -I$(ENRICH_SRC) $(ENRICH_SRC)/thrtutil.c -o cti_build/thrtutil
+	cti_build/thrtutil -o cti_build/cti.thrt -l cti cti_field.csv >/dev/null
 	$(CC) $(CTI_CSTD) -Wall -Wextra -Werror -O2 -march=native -pthread -I. -I$(ENRICH_SRC) \
 	  $(CTI_SRCS) -o test_cti_field
 	./test_cti_field cti_build/cti.thrt
