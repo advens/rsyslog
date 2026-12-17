@@ -106,6 +106,16 @@ helpers:
 	  tld_lookup.c $(JSON_LIB) -o tld_lookup
 	@echo "helpers: ua_lookup tld_lookup"
 
+# user_agent.name alias file loader. Header-only; needs json-c. UA_FAMILY_FILE
+# (optional) names a catalog file to load as well.
+test-ua-family:
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -I. -I../ecs_derive -I$(JSON_INC)/json-c \
+	  test_ua_family.c $(JSON_LIB) -lm -o test_ua_family
+	./test_ua_family $(UA_FAMILY_FILE)
+	$(CC) -std=c11 -Wall -Wextra -O1 -g -fsanitize=address,undefined -I. -I../ecs_derive -I$(JSON_INC)/json-c \
+	  test_ua_family.c $(JSON_LIB) -lm -o test_ua_family_san
+	./test_ua_family_san $(UA_FAMILY_FILE)
+
 # TLD identification table (url.domain last label). Header-only; needs json-c.
 test-tld:
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -I. -I$(JSON_INC)/json-c \
@@ -165,12 +175,13 @@ test-prev-live:
 	  -I. -I$(ENRICH_SRC) test_prev_live.c prev_live.c -o test_prev_live_san
 	./test_prev_live_san conformance.prev
 
-san: test-derive test-cache test-ua test-tld test-party test-cti test-payload test-prev-live fuzz
+san: test-derive test-cache test-ua test-ua-family test-tld test-party test-cti test-payload test-prev-live fuzz
 
 clean:
 	rm -f *.o fuzz_miner fuzz_miner_san test_file_cache test_file_cache_san \
 	  test_ecs_derive test_ecs_derive_san \
-	  test_thrt_ua test_thrt_ua_san test_thrt_tld test_thrt_tld_san \
+	  test_thrt_ua test_thrt_ua_san test_ua_family test_ua_family_san \
+	  test_thrt_tld test_thrt_tld_san \
 	  test_party_threat test_party_threat_san \
 	  test_cti_field test_cti_field_san \
 	  test_thrt_payload test_thrt_payload_san \
