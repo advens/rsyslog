@@ -63,6 +63,10 @@
 
 PRAGMA_IGNORE_Wsign_compare;
 PRAGMA_IGNORE_Wmissing_noreturn;
+/* gcc 13 at -O3 reports a NULL dereference in the flex skeleton
+ * (yy_init_buffer after yyrestart); the buffer stack is allocated or the
+ * scanner aborts through yy_fatal_error before that point. */
+PRAGMA_IGNORE_Wnull_dereference;
 
 FILE *fp_rs_full_conf_output = NULL;
 
